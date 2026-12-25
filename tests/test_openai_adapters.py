@@ -4,6 +4,7 @@ from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
 
 import httpx
+from pytest import MonkeyPatch
 
 from freefall.decide.base import Question
 from freefall.decide.jev import JevDecider
@@ -124,7 +125,8 @@ class AdapterTests(IsolatedAsyncioTestCase):
         from freefall.config import Config
         from freefall.decide import get_decider
 
-        with patch.dict("os.environ", {"FREEFALL_NEMOTRON_BASE_URL": "http://127.0.0.1:18004/v1"}):
+        with MonkeyPatch.context() as env:
+            env.setenv("FREEFALL_NEMOTRON_BASE_URL", "http://127.0.0.1:18004/v1")
             d = get_decider("nemotron", Config())
         self.assertEqual(
             (d.model, d.base_url), ("nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4", "http://127.0.0.1:18004/v1")
@@ -251,7 +253,8 @@ class AdapterTests(IsolatedAsyncioTestCase):
         )
 
     async def test_responses_missing_key_is_a_provider_error_before_connection(self):
-        with patch.dict("os.environ", {}, clear=True), patch("httpx.AsyncClient") as client:
+        with MonkeyPatch.context() as env, patch("httpx.AsyncClient") as client:
+            env.delenv("OPENAI_API_KEY", raising=False)
             stream = OpenAIResponses().stream([Message("user", "Hello")])
             with self.assertRaisesRegex(ProviderError, "OPENAI_API_KEY"):
                 await anext(stream)
