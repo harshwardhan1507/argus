@@ -4,22 +4,25 @@
 //! and a failed window capture means no frame (never a fallback to the
 //! monitor). D3D11 staging readback, then JPEG through WIC.
 //!
-//! Capture sessions stay open between frames. The Windows yellow/orange
-//! capture border is disabled via `IsBorderRequired = false` when supported.
+//! Capture sessions stay open between frames. Keep the Windows capture
+//! border unless Windows grants the app borderless capture.
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use freefall_client_core::backend::{Capture, Frame};
-use freefall_client_core::privacy::{CapturePlan, TargetBinding, WindowInfo};
+use freefall_client_core::privacy::{CapturePlan, TargetBinding, WindowInfo, black_out};
 use freefall_client_core::protocol::DisplayInfo;
+use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{
-    Direct3D11CaptureFramePool, GraphicsCaptureAccess, GraphicsCaptureAccessKind, GraphicsCaptureItem,
-    GraphicsCaptureSession,
+    Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureAccess, GraphicsCaptureAccessKind,
+    GraphicsCaptureItem, GraphicsCaptureSession,
 };
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
+use windows::Security::Authorization::AppCapabilityAccess::AppCapabilityAccessStatus;
 use windows::Win32::Foundation::{HMODULE, LPARAM, RECT};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
@@ -34,7 +37,7 @@ use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
-use windows::core::{BOOL, Interface};
+use windows::core::{BOOL, IInspectable, Interface};
 
 use super::jpeg::Jpeg;
 use super::probe;
@@ -43,6 +46,9 @@ use crate::winlist;
 
 const FORMAT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
 const FIRST_FRAME_WAIT: Duration = Duration::from_secs(2);
+/// One frame waiting to be read, one being read, and one free for the next
+/// to arrive in: with fewer, a frame that arrives during a read is dropped.
+const BUFFERS: i32 = 3;
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
     move |e| format!("capture: {what}: {e}")
@@ -128,81 +134,123 @@ impl D3d {
     }
 }
 
+/// The newest frame Windows has sent that nobody has read yet.
+type Newest = Arc<Mutex<Option<Direct3D11CaptureFrame>>>;
+
+/// A started capture: its frame pool, its session, and where its frames land.
+type Running = (Direct3D11CaptureFramePool, GraphicsCaptureSession, Newest);
+
 /// One open capture: an item (monitor or window), its frame pool and session,
 /// and the last frame (Windows only sends a frame when something changed).
 struct Stream {
+    item: GraphicsCaptureItem,
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
+    newest: Newest,
     size: SizeInt32,
     last: Option<Bgra>,
+    /// The running capture has sent no frame yet.
+    waiting: bool,
+    /// The content size the capture was last started again for.
+    regrown: Option<SizeInt32>,
 }
 
 impl Stream {
     fn open(d3d: &D3d, item: GraphicsCaptureItem) -> Result<Stream, String> {
         let size = item.Size().map_err(err("item size"))?;
-        let pool =
-            Direct3D11CaptureFramePool::CreateFreeThreaded(&d3d.winrt, FORMAT, 2, size).map_err(err("frame pool"))?;
-        let session = pool.CreateCaptureSession(&item).map_err(err("session"))?;
-    // Remove the Windows 11 yellow/orange capture border around the shared region.
-    // Request borderless access once per process (no-op on older Windows builds).
-    static BORDERLESS_REQ: std::sync::Once = std::sync::Once::new();
-    BORDERLESS_REQ.call_once(|| {
-        if let Ok(op) = GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Borderless) {
-            let _ = op.join();
-        }
-    });
-    let _ = session.SetIsBorderRequired(false);
-        session.StartCapture().map_err(err("start"))?;
+        let (pool, session, newest) = Self::start(d3d, &item, size)?;
         Ok(Stream {
+            item,
             pool,
             session,
+            newest,
             size,
             last: None,
+            waiting: true,
+            regrown: None,
         })
     }
 
-    /// The newest frame: drain what Windows queued, keep the last, read it
-    /// back. Waits for the first frame; later, an unchanged screen reuses the
-    /// previous one.
+    fn start(d3d: &D3d, item: &GraphicsCaptureItem, size: SizeInt32) -> Result<Running, String> {
+        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&d3d.winrt, FORMAT, BUFFERS, size)
+            .map_err(err("frame pool"))?;
+        // Windows keeps the frames nobody took and drops every new one once
+        // all buffers are full, and it only sends a frame when something
+        // changed. Frames left in the pool until the next read are therefore
+        // the oldest since the last read, and after a few quick changes the
+        // screen's final state is never seen. So each frame is taken as it
+        // arrives (on Windows' own thread: the pool is free threaded) and the
+        // one before it handed back: what waits here is always the newest.
+        let newest = Newest::default();
+        let slot = newest.clone();
+        pool.FrameArrived(&TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(
+            move |pool, _| {
+                if let Some(pool) = pool.as_ref() {
+                    while let Ok(f) = pool.TryGetNextFrame() {
+                        if let Some(old) = slot.lock().unwrap_or_else(PoisonError::into_inner).replace(f) {
+                            let _ = old.Close();
+                        }
+                    }
+                }
+                Ok(())
+            },
+        ))
+        .map_err(err("frame handler"))?;
+        let session = pool.CreateCaptureSession(item).map_err(err("session"))?;
+        // A resize can restart capture. Reuse the Windows decision for this process.
+        static BORDERLESS_ALLOWED: OnceLock<bool> = OnceLock::new();
+        if *BORDERLESS_ALLOWED.get_or_init(|| {
+            GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Borderless)
+                .and_then(|request| request.join())
+                .is_ok_and(|status| status == AppCapabilityAccessStatus::Allowed)
+        }) {
+            let _ = session.SetIsBorderRequired(false);
+        }
+        session.StartCapture().map_err(err("start"))?;
+        Ok((pool, session, newest))
+    }
+
+    fn take(&self) -> Option<Direct3D11CaptureFrame> {
+        self.newest.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+
+    /// The newest frame, read back. Waits for the first frame of a capture;
+    /// later, an unchanged screen reuses the previous one.
     fn latest(&mut self, d3d: &D3d) -> Result<&Bgra, String> {
-        let deadline = Instant::now()
+        let mut deadline = Instant::now()
             + if self.last.is_none() {
                 FIRST_FRAME_WAIT
             } else {
                 Duration::ZERO
             };
         loop {
-            let mut newest = None;
-            while let Ok(f) = self.pool.TryGetNextFrame() {
-                if let Some(old) = newest.replace(f) {
-                    let _ = old.Close();
-                }
-            }
-            if let Some(f) = newest {
-                let content = f.ContentSize().map_err(err("content size"))?;
-                if !frame::has_pixels(content.Width, content.Height) {
-                    // A minimized or mid-resize window sends an empty frame:
-                    // skip it (Recreate would fail with E_INVALIDARG) and keep
-                    // the last frame, as for an unchanged screen.
-                    let _ = f.Close();
-                } else {
-                    let surface = f.Surface().map_err(err("surface"))?;
-                    let access: IDirect3DDxgiInterfaceAccess = surface.cast().map_err(err("surface access"))?;
-                    // SAFETY: the surface wraps a D3D11 texture on our device.
-                    let texture: ID3D11Texture2D = unsafe { access.GetInterface() }.map_err(err("texture"))?;
-                    let img = d3d.read(&texture, content);
-                    let _ = f.Close();
-                    if content.Width != self.size.Width || content.Height != self.size.Height {
-                        // The window or monitor changed size: new buffers for the next frames.
-                        self.pool
-                            .Recreate(&d3d.winrt, FORMAT, 2, content)
-                            .map_err(err("recreate"))?;
-                        self.size = content;
+            if let Some(f) = self.take() {
+                let read = Self::read(d3d, &f);
+                let _ = f.Close(); // hands the buffer back to the pool
+                // A minimized window can send a frame with no pixels: the last
+                // frame with pixels stands, and no buffers are made for it.
+                if let Some((img, content)) = read? {
+                    self.last = Some(img);
+                    self.waiting = false;
+                    let cut_off = frame::cut_off([content.Width, content.Height], [self.size.Width, self.size.Height]);
+                    if cut_off && self.regrown != Some(content) {
+                        // The window or monitor grew past the buffers, so this
+                        // frame holds only their part of it. New buffers alone
+                        // would leave it that way until the window next redraws.
+                        // A capture always sends a first frame: start one at the
+                        // new size and wait for it. Once per size, so this cannot
+                        // loop; without that frame the cut-off one stands (still
+                        // only this item's own pixels).
+                        let (pool, session, newest) = Self::start(d3d, &self.item, content)?;
+                        self.close();
+                        (self.pool, self.session, self.newest, self.size) = (pool, session, newest, content);
+                        self.regrown = Some(content);
+                        self.waiting = true;
+                        deadline = Instant::now() + FIRST_FRAME_WAIT;
                     }
-                    self.last = Some(img?);
                 }
             }
-            if self.last.is_some() || Instant::now() >= deadline {
+            if (self.last.is_some() && !self.waiting) || Instant::now() >= deadline {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -211,12 +259,37 @@ impl Stream {
             .as_ref()
             .ok_or_else(|| "capture: Windows.Graphics.Capture sent no frame".into())
     }
+
+    /// A frame's pixels and its content size, or none when it has no pixels.
+    /// A window smaller than the buffers is read as its content part; a
+    /// larger one is cut off at them.
+    fn read(d3d: &D3d, f: &Direct3D11CaptureFrame) -> Result<Option<(Bgra, SizeInt32)>, String> {
+        let content = f.ContentSize().map_err(err("content size"))?;
+        if !frame::has_pixels(content.Width, content.Height) {
+            // A minimized or mid-resize window sends an empty frame: skip it
+            // (new buffers at that size would fail with E_INVALIDARG).
+            return Ok(None);
+        }
+        let surface = f.Surface().map_err(err("surface"))?;
+        let access: IDirect3DDxgiInterfaceAccess = surface.cast().map_err(err("surface access"))?;
+        // SAFETY: the surface wraps a D3D11 texture on our device.
+        let texture: ID3D11Texture2D = unsafe { access.GetInterface() }.map_err(err("texture"))?;
+        Ok(Some((d3d.read(&texture, content)?, content)))
+    }
+
+    /// Ends the capture (and its border) and hands back the frame still waiting.
+    fn close(&self) {
+        let _ = self.session.Close();
+        let _ = self.pool.Close();
+        if let Some(f) = self.take() {
+            let _ = f.Close();
+        }
+    }
 }
 
 impl Drop for Stream {
     fn drop(&mut self) {
-        let _ = self.session.Close();
-        let _ = self.pool.Close();
+        self.close();
     }
 }
 
@@ -401,7 +474,9 @@ impl Capture for WinCapture {
         let Some(keep) = &plan.keep else {
             // Full screen: the monitor, cropped to the plan's region.
             let (img, rect) = self.monitor_stream(display)?;
-            let img = frame::crop(img, [rect[0] as f64, rect[1] as f64], plan.region)?;
+            let mut img = frame::crop(img, [rect[0] as f64, rect[1] as f64], plan.region)?;
+            let hide = plan.hidden_after_grab(probe::password_manager_windows);
+            black_out(&mut img.data, img.width, img.height, 4, plan.region, &hide);
             return self.encode(img, None);
         };
         // Private mode: only the bound instance's own windows, each from its
@@ -452,7 +527,13 @@ impl Capture for WinCapture {
                 keep: *part,
             })
             .collect();
-        let img = frame::composite(plan.region, &layers);
+        let mut img = frame::composite(plan.region, &layers);
+        let hide = plan.hidden_after_grab(probe::password_manager_windows);
+        black_out(&mut img.data, img.width, img.height, 4, plan.region, &hide);
         self.encode(img, Some(target))
+    }
+
+    fn password_manager_windows(&self) -> Vec<[f64; 4]> {
+        probe::password_manager_windows()
     }
 }

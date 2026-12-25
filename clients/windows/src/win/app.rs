@@ -486,7 +486,8 @@ fn worker(rx: Receiver<ToWorker>, ui: impl Fn(ToUi) + Clone + 'static, mut setti
             return Err("Request cancelled".into());
         }
         update(id, RequestUpdate::Stage("connecting"));
-        let t = WsTransport::connect(app::BRAIN_URL, Duration::from_secs(5))
+        let ipc_timeout = Duration::from_secs(5);
+        let t = WsTransport::connect_with(app::BRAIN_URL, ipc_timeout, ipc_timeout)
             .map_err(|e| format!("Brain IPC connection failed: {e}"))?;
         let backends = win::backends(target.map(|(b, _)| *b), settings.mode == Mode::Background)?;
         if let Some((binding, name)) = target {

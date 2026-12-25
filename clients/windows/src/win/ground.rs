@@ -271,7 +271,7 @@ pub(super) fn desktop_action(kind: &ActionKind, cancelled: impl Fn() -> bool) ->
         return Err("No other foreground window was detected".into());
     }
 
-    use freefall_client_core::{backend::Capture, privacy::CapturePlan};
+    use freefall_client_core::{backend::Capture, privacy};
     use std::io::Write;
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::UI::Shell::{FOLDERID_Pictures, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
@@ -292,12 +292,16 @@ pub(super) fn desktop_action(kind: &ActionKind, cancelled: impl Fn() -> bool) ->
     let region = capture
         .display_bounds(display.id)
         .ok_or("The selected display is unavailable")?;
+    // Match the session path: mask password managers visible before or after the grab.
+    let hide = privacy::hidden_rects(&capture.password_manager_windows(), region);
     let frame = capture.grab(
         display.id,
-        &CapturePlan {
+        &privacy::CapturePlan {
             region,
             keep: None,
             windows: None,
+            hide,
+            hide_password_managers: true,
         },
     )?;
     if cancelled() {
