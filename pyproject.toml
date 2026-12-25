@@ -68,7 +68,7 @@ dependencies = [
 # Live microphone input. Not needed for --voice-file.
 voice = ["sounddevice==0.5.6"]
 # On-device speech-to-text (audio/local_speech.py), about 121 MB. Not in the
-# default dependencies. The Windows MSI bundles them using the Windows brain lock.
+# default dependencies or the Windows MSI. Install the extra on Python 3.12 or 3.13.
 # Nothing installs them at runtime. onnx-asr has the preprocessing and
 # decoding of each model family. These pins have wheels for Python 3.12 and 3.13.
 local-stt = [

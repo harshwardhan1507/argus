@@ -137,7 +137,6 @@ def test_the_windows_lock_matches_the_pins_with_pywin32_and_without_mac_packages
     assert not any(n.startswith("pyobjc") for n in lock) and "onnxruntime" not in lock
 
 
-
 def test_markers_are_evaluated_strictly(dmg):
     assert dmg._for_platform("pywin32==312; sys_platform == 'win32'", "win32", "3.13")
     assert not dmg._for_platform("pywin32==312; sys_platform == 'win32'", "darwin", "3.13")

@@ -6,9 +6,8 @@ A model is fetched once with `freefall speech-model install <spec>`, pinned to
 one revision and checked against the hashes below. After that nothing leaves
 the machine to transcribe.
 
-Needs the `local-stt` extra (onnx-asr, onnxruntime, numpy). Freefall.dmg's
-brain ships with it (hashed in scripts/brain-lock.txt) and install.sh adds it
-on Python 3.12 or 3.13. Nothing installs Python packages at runtime: only
+Needs the `local-stt` extra (onnx-asr, onnxruntime, numpy) on Python 3.12
+or 3.13. Nothing installs Python packages at runtime: only
 the model files are downloaded, each checked against its SHA-256.
 """
 

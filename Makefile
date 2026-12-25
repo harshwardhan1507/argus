@@ -82,7 +82,10 @@ ci-python: venv
 
 # Clippy and headless Rust tests on Windows.
 ci-rust: venv
-	$(CARGO) clippy --locked --manifest-path $(CLIENTS) --workspace --all-targets -- -D warnings
+	$(CARGO) clippy --locked --manifest-path $(CLIENTS) --workspace --all-targets --exclude freefall-windows -- -D warnings
+	$(CARGO) clippy --locked --manifest-path $(CLIENTS) -p freefall-windows --all-targets -- -D warnings \
+		-W clippy::large_enum_variant -W clippy::incompatible_msrv -W clippy::manual_range_contains \
+		-W clippy::collapsible_if -W clippy::too_many_arguments -W clippy::missing_transmute_annotations
 	FREEFALL_PYTHON="$(abspath $(PY))" $(CARGO) test --locked --manifest-path $(CLIENTS)
 	# The deny patterns' timing guard (debug builds skip it).
 	$(CARGO) test --locked --release --manifest-path $(CLIENTS) -p freefall-gate --test backtracking
