@@ -1,3 +1,20 @@
+# A.R.G.U.S. — Autonomous Reasoning and General Utility System
+
+**A.R.G.U.S.** is a standalone, low-latency, native Windows/Rust voice and screen AI assistant (Personal OS Companion) designed for $0-friendly workflows on standard laptops (Intel Core i5 / Arc iGPU / 16 GB RAM).
+
+> Originally built on the Windows/Rust foundation of [walidboulanouar/freefall](https://github.com/walidboulanouar/freefall) (MIT License).  
+> This repository (`harshwardhan1507/argus`) is an **independent standalone project** and is **not** an official release of `walidboulanouar/freefall`. See [`NOTICE.md`](NOTICE.md) for full attribution.
+
+- **Windows Blueprint & Phase Roadmap:** [`docs/windows-roadmap.md`](docs/windows-roadmap.md)
+- **Windows Integration Notes:** [`docs/windows-desktop-integration.md`](docs/windows-desktop-integration.md)
+- **Voice Diagnostics & Measurements:** [`docs/windows-voice-diagnostics.md`](docs/windows-voice-diagnostics.md)
+- **Windows Client & Packaging:** [`clients/windows/README.md`](clients/windows/README.md)
+
+---
+
+<details>
+<summary><b>Upstream Freefall v0.3.1 Technical Reference (click to expand)</b></summary>
+
 <h1 align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/freefall-logo-dark.png">
@@ -611,3 +628,5 @@ make test                     # Python tests, then Swift tests (CI runs the same
 MIT. See [LICENSE](LICENSE).
 
 The optional pointer lane talks to [Dexter-1 0.8B](https://huggingface.co/SteelmanLabs/Dexter-1-0.8B) by Steelman Labs, whose model and [server code](https://github.com/Steelman-Labs/dexter) are licensed under Apache 2.0. Neither is bundled; you run the server yourself.
+
+</details>

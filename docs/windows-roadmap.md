@@ -1,234 +1,207 @@
-# Windows voice and screen agent roadmap
+# A.R.G.U.S. — Windows Master Engineering Blueprint & Roadmap
 
-**Status** — Phases 2–7 are planned. Each phase needs approval before work starts.
-The baseline is the Phase 1 merge of Windows checkpoint `67ae321` and upstream
-v0.3.1 at `3d37d8b`. File references use symbols so they survive line changes.
+**Project:** **A.R.G.U.S.** (*Autonomous Reasoning and General Utility System*) — Native Windows Voice + Screen AI Assistant  
+**Repository:** [`harshwardhan1507/argus`](https://github.com/harshwardhan1507/argus) (Public standalone repository, default branch `main`)  
+**Upstream Reference:** [`walidboulanouar/freefall`](https://github.com/walidboulanouar/freefall) (MIT License; read-only `upstream` remote, pinned baseline `v0.3.1` / `3d37d8b`)  
+**Local Workspace:** `D:\Programming\ARGUS` (Microsoft Windows build 26300)  
+**Legacy Backup Fork:** `harshwardhan1507/freefall` (`D:\Programming\Freefall-Windows`, Draft PR `#1310` — kept untouched as backup)  
+**Target Hardware:** Intel Core i5 / Core Ultra 5, Intel Arc integrated graphics (iGPU), 16 GB RAM  
+**Timeline:** 1-Month (4-Week) Sprint  
+**Status:** **Phase 1 & standalone repo transfer complete. Phases 2–8 are planned.** Each phase requires explicit user approval before implementation begins.  
+**Last Updated:** December 25, 2026  
 
-**Privacy warning for this baseline** — Keep real password managers closed and
-use synthetic data for screen tests. After the pinned merge, upstream
-[`98c9b94`](https://github.com/walidboulanouar/freefall/commit/98c9b94ebe03bff926fb18f60092273ea39835f6)
-corrected how Private mode masks a target vault when another app covers it.
-Private capture omits the covering app, so the visible desktop alone cannot
-determine which pixels to hide. Review that fix separately before using real
-data. This roadmap does not change the pinned code.
+> **Canonical Specification Notice:** This document is the single source of truth for A.R.G.U.S.'s planned feature scope, architecture, guardrails, and phase roadmap. Symbol names are used instead of brittle line numbers so references remain valid across git branches and upstream merges. Other Windows docs link here rather than duplicating this specification.
 
-## Design rules
+> **Privacy Warning for This Baseline:** Keep real password managers closed and use synthetic data for screen tests. After the pinned `3d37d8b` merge, upstream [`98c9b94`](https://github.com/walidboulanouar/freefall/commit/98c9b94ebe03bff926fb18f60092273ea39835f6) corrected how Private mode masks a target vault when another app covers it. Private capture omits the covering app, so the visible desktop alone cannot determine which pixels to hide. Review that fix separately before using real data.
 
-- Keep the Windows client native Rust. Use Win32 for windows and input, WASAPI
-  for audio, Windows Graphics Capture for pixels and UI Automation (UIA) for
-  controls. Rust owns cancellation, timing and local actions. Reuse the existing
-  Python provider sessions. Embed WebView2 only for settings. No Electron.
-- Show listening, thinking, waiting for approval, acting and stopped states
-  immediately. Keep the current target and sharing scope visible. Keep a local
-  Stop control and keyboard shortcut available even when the network stalls.
-- Require a fresh, explicit yes before sending, deleting, purchasing or handling
-  credentials. Expiry, dismissal, lost focus on the target, cancellation and
-  missing confirmation UI must fail safely. Keep upstream password-manager
-  masking, secure-field checks, frame validation and mandatory confirmations.
-  Use harmless fixtures for risky actions.
-- Start with offline fixtures. Ask before any paid API call. Obtain disclosure
-  consent before transmitting audio or screen content. Keep secrets, user text,
-  screenshots and raw recordings out of diagnostics and CI artifacts.
+---
 
-## Phase 2 — Make the packaged demo diagnosable and Stop reliable
+## 1. Executive Vision, Identity & Core Decisions
 
-**Why** — A stale test can time out even when the app progresses. A status change
-alone cannot prove that work stopped. Current telemetry can include a request's
-words, so it is unsafe to upload raw logs.
+A.R.G.U.S. is a low-latency, \$0-cost-friendly native Windows voice and screen AI assistant modeled after a calm, concise, high-competence technical butler (JARVIS-inspired):
+* **Wake word & trigger target:** Transition from legacy `"Hey JARVIS"` wake word to **`"Hey Argus"`** / **`"Argus"`** (evaluating false-positive rate on real hardware), paired with instant global hotkey **`Ctrl+Shift+Space`**.
+* **Signature interactions:** Morning briefing (*"Argus, good morning."*), project status check (*"Argus, what's the status of my projects?"*), and concise action confirmation (*"Certainly, sir."*).
+* **Core stack:** **100% native Rust** on Windows (`windows` crate, WASAPI, Direct3D 11 Windows Graphics Capture, Microsoft UI Automation, and `SendInput`) paired with Freefall's shared `clients/core` and Python AI brain.
 
-1. **Protect diagnostics first.** In [win/app.rs](../clients/windows/src/win/app.rs)
-   (`append_telemetry`, `diagnostic_event`, `append_log`) and
-   [fsm.rs](../clients/windows/src/fsm.rs) (`to_json`), replace free-form logging
-   with an allowlist of request IDs, stage names, elapsed times, outcome codes
-   and safe counters. Scrub the file at
-   `%LOCALAPPDATA%\Freefall\telemetry.jsonl` at write time and protect exports,
-   status endpoints and test failure output. Keep partial/final transcripts,
-   commands, replies, error text, titles, prompts and keys out. Never collect
-   historical logs. Test with distinctive dummy strings and block upload on a leak.
-2. **Find the first failing stage.** Use a fresh Windows runner and the installed
-   Start menu shortcut, isolated settings, `fake:demo`, Dry-run and no keys.
-   Trace launch, settings, brain spawn and exit, readiness, connection, owner
-   handshake, recipient disclosure and answer, first capture, submission, first
-   reply and terminal task event in their observed order. Include safe stage
-   timings on success and failure. Compare the packaged run with a source run.
-   Separate a missing test observation from a stalled process or lost event.
-   Reproduce the break, correct its cause and keep the existing time budget.
-3. **Repair the smoke test.** [check-desktop.ps1](../clients/windows/packaging/check-desktop.ps1)
-   looks for old dialog IDs (101, 105, 102) and the literal `Stopped`. The UI
-   also uses `Interrupted` for cancellation. Drive the actual UI by stable
-   accessible controls, verify state and request ID, and assert completion,
-   cancellation of a second task and success of a third. Do not dump history.
-   Only upload newly generated, validated stage records, including on failure.
-4. **Cancel locally.** Link `stop_request` and the request flag in `win/app.rs`
-   with [session.rs](../clients/core/src/session.rs) (`Client::run_queue`).
-   Wake the worker directly on Stop, local spoken Stop or double Esc. Remove the
-   250 ms watchdog dependency for Esc. The UI button already posts a message
-   and the active worker pumps at 50 ms. Interrupt waits, reject pending
-   approvals, invalidate stale replies, clear queued actions and speech, release
-   held input and check cancellation immediately before each side effect.
+### Why Native Rust Over Electron or Local Ollama
+* **Opensky (`saadkamal/opensky`):** Strong ready-made Windows consumer app (signed Electron `.exe`, numbered controls, Gemini Live / OpenAI Realtime), but carries Electron browser memory and IPC overhead. **Decision:** Adopt Opensky's best UX patterns (local-first active-window checks, numbered UI Automation controls, clean approval gates, signed MSI readiness) natively in Rust.
+* **DeskDive (`lymvista/deskdive`):** Lightweight Rust binary with click-through HUD excluded from capture and instant takeover deadband. **Decision:** Borrow its native Windows HUD and capture-exclusion patterns.
+* **Local Ollama (e.g., `qwen2.5vl:3b`):** Ruled out for the main vision/brain loop on an Intel i5 + Intel Arc iGPU + 16 GB shared RAM laptop (frequent CPU fallback and high RAM pressure alongside Chrome, Windows, and local STT). Keep local compute strictly to lightweight audio (Zipformer STT) and instant Rust commands.
+* **MCP-Only Host Mode (`freefall mcp` inside Antigravity):** Ruled out as the primary UX because it forces the user to talk to Antigravity instead of pressing `Ctrl+Shift+Space` with A.R.G.U.S.'s own floating UI. Instead, **A.R.G.U.S. acts as an MCP Client** connecting to external services (GitHub, Google Calendar, Gmail).
 
-**Acceptance** — Repeated cold and warm installations complete the no-key demo
-without extending timeouts. No dummy secrets or text appear in the log, console
-or artifacts. Test Stop during startup, a stalled connection, a wait, an approval,
-speech and a multi-action batch. Verify no later action fires and a new request
-works. Measure from local Stop input to cancellation and release in **under
-200 ms**. Record spoken detection delay separately, including the time from
-the last voiced sample. Report misses even when the UI updates immediately.
+---
 
-## Phase 3 — Stream live voice and share one app launcher
+## 2. Hard Guardrails & Operating Rules (Non-Negotiable)
 
-**Why** — Waiting for 550 ms of silence and a complete local transcript uses
-more than the entire simple-command budget before a provider can act.
+1. **Strict Phase Gates:** Execute one phase at a time. Never start the next phase without explicit user approval.
+2. **Git Safety:**
+   * NEVER force-push.
+   * NEVER delete branches.
+   * NEVER push to `upstream` (configured with `no_push`), and NEVER modify `harshwardhan1507/freefall`, `windows/native-desktop-integration`, or Draft PR `#1310`.
+   * Perform new phase work on dedicated branches off `main` (e.g., `phase2/reliability-stop-privacy`).
+3. **Local Machine & Hardware Boundary:**
+   * Even when an AI coding agent runs locally in `D:\Programming\ARGUS`, it must NEVER move the mouse, send keyboard/mouse input, record from the microphone, play audio, or capture personal windows without explicit permission for that specific test.
+   * Run headless builds/unit tests locally (`cargo check`, `cargo test`, `pytest`), and use **GitHub Actions Windows runners** for clean-room builds and packaged MSI/UI smoke tests.
+   * Never claim mic, audio, cursor, DPI, or live UI behavior "works" unless actually verified on real hardware. Mark hardware-dependent checks as **UNVERIFIED** and provide manual test steps.
+4. **Privacy & Secrets:**
+   * NEVER commit API keys, tokens, OAuth credentials, or personal data.
+   * NEVER log secrets, raw spoken transcripts, or typed text in local telemetry or CI artifacts.
+5. **Paid APIs:**
+   * Always ask explicit permission before calling any paid API. Default to \$0 free tiers, offline/local Rust execution, or `fake:demo` for automated tests.
+6. **Code-Enforced Safety Contract:**
+   * Always confirm before **send, delete, purchase, login, or credential/password-field** actions (enforced in local code, never left solely to the LLM).
+   * Expiry, dismissal, lost focus on the target, cancellation, and missing confirmation UI must fail safely.
+   * **"Stop" is local** and must cancel all queued actions immediately (**< 200 ms**) without waiting for the cloud.
+7. **After-Phase Reporting Format:**
+   * For every step/phase, explain in plain language: (1) What was done, (2) Why, (3) Files affected, (4) What happened (test/CI results), and (5) What the user must test or approve next.
 
-- In [win/voice.rs](../clients/windows/src/win/voice.rs) and
-  [win/streaming.rs](../clients/windows/src/win/streaming.rs), stream bounded
-  PCM chunks from WASAPI through the authenticated session while the user
-  speaks. Keep offline recognition and local Stop available. Show the selected
-  provider and mic state. Never queue stale speech after a reconnect.
-- Reuse the persistent [Gemini](../src/freefall/live/gemini.py) and
-  [OpenAI](../src/freefall/live/openai.py) adapters. In `Client::pump`, decode
-  incoming binary reply audio, validate format and sequence, and play through
-  the native output path. Interrupt playback on Stop or when the user speaks
-  again. Do not block the command queue on audio.
-- Expose only `open_app` in the prototype. Route
-  [jarvis.rs](../clients/windows/src/jarvis.rs) (`launch`) and `Client::open`
-  through one Rust executor with the same validation, allowlist, mode, consent,
-  cancellation and result checks. Verify the intended window actually opened.
-  Deduplicate repeated tool calls. Do not accept arbitrary shell commands.
+---
 
-**Acceptance** — Prove sequential turns reuse one session. Exercise missing
-audio, reconnect, duplicate calls, cancellation and a rejected target offline.
-With separate approval, compare Gemini and OpenAI on the same human commands,
-device and network. Record warm and cold results using the following markers.
+## 3. Verified Baseline & Audit Findings
 
-### How to measure latency
+### 3.1 Repository & Branch State
+* **Standalone transfer baseline:** Branched from verified `phase1/windows-upstream` commit `7f4b77f` (which merges `upstream/main` `3d37d8b` / v0.3.1 onto Windows checkpoint `67ae321` in `ff49a7c`, adds formatting and roadmap docs, and documents the post-pin `98c9b94` private-capture note).
+* **Active repo:** `https://github.com/harshwardhan1507/argus` (`origin`, default branch `main`).
+* **Upstream reference:** `https://github.com/walidboulanouar/freefall.git` (`upstream`, push disabled via `no_push`).
+* **Upstream v0.3.0–v0.3.1 Fixes Preserved During Merge:**
+  * Password-manager window blackout in Windows screen captures (1Password, Bitwarden, KeePassXC, KeePass, Dashlane, LastPass, Proton Pass, Credential Manager).
+  * Windows password-field detection and mandatory confirmation before typing.
+  * Windows shell & PowerShell obfuscation blocking (`cmd` carets, PowerShell backticks, `%COMSPEC%`, `$env:ComSpec`, `-EncodedCommand` variants).
+  * Non-bypassable confirmations (logins, payments, signatures, second message in same task, Return in focused chat field, `Alt+F4`/`Ctrl+W`/`Ctrl+Q`/`Ctrl+F4`).
+  * Consent-before-first-frame, no typed text in logs, loop guards, Hinglish safety triggers (`"bhej do"`, `"mita do"`, `"kharid lo"`, `"bhugtan karo"`), and clear brain error propagation.
 
-Use a monotonic Rust clock and a request ID. Record events as they happen.
-Streaming events may arrive out of order. Mark absent stages as unavailable.
-Do not subtract timestamps from different machines.
+### 3.2 Current Architecture (Before Phases 2–8)
+* **Layer A — Native Windows Rust Client (`clients/windows/src/`):**
+  * [win/app.rs](../clients/windows/src/win/app.rs) (monolithic coordination file; handles lifecycle, tray, hotkeys, workers, rendering, settings, routing, cancellation — target for modularization in Phase 6).
+  * [win/capture.rs](../clients/windows/src/win/capture.rs) (Windows Graphics Capture + D3D11 + JPEG; already drains queued frames via `TryGetNextFrame` to keep the newest frame).
+  * [win/ax.rs](../clients/windows/src/win/ax.rs) (Microsoft UI Automation: `InvokePattern`, `ValuePattern`, `TogglePattern`).
+  * [win/input.rs](../clients/windows/src/win/input.rs) (Win32 messages for background input, `SendInput` for foreground).
+  * [win/monitor.rs](../clients/windows/src/win/monitor.rs) (Physical input monitoring and Double-Escape emergency interruption).
+  * [jarvis.rs](../clients/windows/src/jarvis.rs) (Local simple command router; `launch` uses `ShellExecuteW`).
+  * [fsm.rs](../clients/windows/src/fsm.rs) (Request states, timeouts, timing records, `to_json`).
+  * [motion.rs](../clients/windows/src/motion.rs) (Cubic Bézier cursor animation, velocity continuity, reduced motion).
+  * [settings_ui.rs](../clients/windows/src/settings_ui.rs) (Single Rust file with local HTTP server + embedded HTML/CSS/JS launched in Microsoft Edge `--app` mode, polling state with `setInterval(poll, 350)`).
+  * Voice modules: [win/voice.rs](../clients/windows/src/win/voice.rs) (WASAPI 24 kHz mono PCM16), [win/streaming.rs](../clients/windows/src/win/streaming.rs), [win/speaker.rs](../clients/windows/src/win/speaker.rs) (Kokoro 82M / Windows SAPI), [win/sherpa/mod.rs](../clients/windows/src/win/sherpa/mod.rs) (Zipformer English, Nemotron 3.5 Streaming 600M multilingual, Hey JARVIS wake word).
+* **Layer B — Shared Rust Core (`clients/core/src/`):**
+  * [session.rs](../clients/core/src/session.rs) & [transport.rs](../clients/core/src/transport.rs): Local WebSocket (`ws://127.0.0.1:8765/v1/session`), session management, mutual HMAC owner auth, command queue (`Client::run_queue`), screenshot encoding, coordinate mapping, confirmation requests.
+* **Layer C — Python AI Brain (`src/freefall/`):**
+  * [server/session.py](../src/freefall/server/session.py), [server/dispatch.py](../src/freefall/server/dispatch.py), [safety/gate.py](../src/freefall/safety/gate.py).
+  * [providers/agy.py](../src/freefall/providers/agy.py) (Persistent Antigravity CLI subprocess via newline-delimited JSON; historical warm follow-up ~2.9 s).
+  * [live/agent.py](../src/freefall/live/agent.py), [live/gemini.py](../src/freefall/live/gemini.py) (Gemini Live), [live/openai.py](../src/freefall/live/openai.py) (OpenAI Realtime) — already implemented in Python, not yet wired to the Windows desktop audio stream.
 
-| Marker | Observation |
-| --- | --- |
-| T0 | Last voiced input sample, or submit time for a typed command |
-| T1 | End of turn detected |
-| T2 | Final transcript available, if the route produces one |
-| T3 | Complete tool request received or local intent resolved |
-| T4 | Validation and any required human approval complete |
-| T5 | OS action dispatched, including actual click dispatch |
-| T6 | Expected result observed in the target app |
-| T7 | First reply audio submitted to WASAPI. Check audibility separately. |
+### 3.3 Critical Bugs Found in Audit & Real-Machine Testing
+1. **Startup UX Bug (Real-Machine Test):** Launching currently auto-opens the Edge `--app` Settings window. **Required:** Start silently into the system tray + floating right-edge dot + cursor only; `Ctrl+Shift+Space` activates/toggles immediately; Settings opens only on explicit user click.
+2. **Hardcoded App Launching (Real-Machine Test):** `"Open Spotify"` and `"Open Notepad"` work locally in `jarvis.rs`, but `"Open Zed"` or `"Open File Explorer"` fall through to AI "thinking" and stall. Meanwhile, `Client::open` in `clients/core/src/session.rs` lacks a unified Windows executor with `jarvis::launch`.
+3. **Broken AI Brain Round-Trip (Real-Machine Test):** Even `"2 + 2"` and `"Write 1, 2, 3 in Notepad"` get stuck in "thinking", time out, or get interrupted because `agy:default` stalls/hangs without surfacing `stderr` and Background targeting fails.
+4. **Background Targeting Mismatch (`win/app.rs` `resolve_target` / `win/input.rs`):** `resolve_target` ignores the `_front` foreground-window argument when Private App is empty, causing `win/input.rs` to return `no_target_app` and creating a privacy risk if full-screen capture were used as an implicit fallback.
+5. **Predefined Corner Cursor Sweep (Real-Machine Test):** The cursor moves upward in a fixed right-to-left top-corner path instead of moving to real UI targets.
+6. **Emergency Stop Gap (`win/app.rs` `stop_request` / `TIMER_WATCHDOG` vs `session.rs` `Client::run_queue`):** UI cancellation watchdog uses a 250 ms timer (exceeding the `< 200 ms` target), and the UI cancellation flag is not unified with the shared Rust command queue.
+7. **Voice Latency Bottleneck (`win/app.rs` / `session.rs` `Client::pump`):** Default 550 ms trailing silence threshold alone exceeds the `< 500 ms` simple command budget; AI waits for final local transcript instead of streaming audio; `Client::pump` drops incoming `Incoming::Binary(_)` audio frames.
+8. **Telemetry Privacy Leak (`win/app.rs` `append_telemetry`, `diagnostic_event`, `append_log`; `fsm.rs` `to_json`):** `%LOCALAPPDATA%\Freefall\telemetry.jsonl` still writes full commands/spoken transcripts and reply text in completed records. Must be scrubbed at write time before uploading any CI artifacts.
+9. **Packaged Demo Timeout & Outdated Smoke Test ([check-desktop.ps1](../clients/windows/packaging/check-desktop.ps1)):** Packaged `fake:demo` timed out after disclosure acceptance; additionally, `check-desktop.ps1` still targets legacy Win32 dialog IDs (`101–106`) and literal status `"Stopped"` instead of `"Interrupted"`.
 
-Report sample count, median, P95, failures per attempt and cancellations by
-route, provider and cold/warm state. Record T5 − T0 for simple local commands
-(**under 500 ms**) and speech end to cloud action (**about 1 s**). Record
-T5 − T3 for tool to click (**under 50 ms** on already-authorized actions).
-Report approval wait separately and retain end-to-end time. Never skip safety
-checks to meet a budget. Track T6 separately to catch launches that silently fail.
+---
 
-## Phase 4 — Bind the right window and number its controls
+## 4. Target Architecture: 3-Tier Auto-Router & Isle-Style CLI Lifecycle
 
-**Why** — `resolve_target` in `win/app.rs` ignores the remembered foreground
-window. An empty Private target currently returns no binding. Full-screen
-capture must never be an implicit recovery path for restricted modes.
+Never use an LLM to decide which LLM to call. Route every request in **< 1 ms** using deterministic rules + automatic escalation, enforcing **one shared action contract** across all tiers (`click(element_id)`, `type(text)`, `press_key(keys)`, `open_app(name)`, `speak(text)`, `show_card(payload)`).
 
-- Resolve the explicit app or last eligible foreground window before Freefall
-  takes focus. Verify the process identity, creation time and window again
-  before capture or action. Pause and ask for a target if it disappears,
-  changes identity or is ambiguous. Keep capture within the approved scope.
-- Inspect the bound window locally through [win/ax.rs](../clients/windows/src/win/ax.rs)
-  first. Extend the existing element table with numbered, actionable controls.
-  Associate each ID with its target and snapshot. Share only the minimal safe
-  role and label when needed. Never expose protected values or descendants.
-- Use ID-based UIA actions before coordinates. Revalidate each ID and refuse
-  expired or changed controls. Only when pixels are needed and allowed, consume
-  the newest frame from [win/capture.rs](../clients/windows/src/win/capture.rs).
-  Drop stale frames, mask password managers before encoding and avoid a backlog.
+| Tier | Engine | Latency Target | Cost | Responsibilities |
+| :--- | :--- | :--- | :--- | :--- |
+| **Tier 1: Instant Local Rust** | `jarvis.rs` + `win/ax.rs` + `SendInput` | **< 20–100 ms** (voice < 500 ms) | **\$0** | Math (`fend-core` or `evalexpr`), media keys (`VK_MEDIA_PLAY_PAUSE`, `NEXT_TRACK`, `STOP`), screenshots (`win/capture.rs`), dynamic Windows app/file launching (Start Menu `.lnk`, App Paths registry, `PATH`, `explorer.exe`, `zed`), direct dictation, and instant **Stop**. |
+| **Tier 2: Fast Free API** | **NVIDIA NIM** (`integrate.api.nvidia.com/v1`) and/or **Google AI Studio Free Tier** (`gemini-live-1`; `gemini-live-duplex-1` opt-in due to free-tier daily cap) | **~0.5–1.5 s** | **\$0** | Quick Q&A (`"2 + 2"`), writing into Notepad, single-app browser/YouTube control (*"open Chrome tab, find video, play, seek to 1:30"*), numbered UIA control clicks, and structured MCP summaries (Calendar/Gmail/GitHub). Verify exact active model IDs during Phase 3. |
+| **Tier 3: Heavy CLI Runner** | Background **`agy` CLI** (optional auto-discovered Claude Code / Codex) with `--effort low/medium`, `--input-format stream-json --output-format stream-json`, `--json-schema`, `--print-timeout` | **~2–6+ s** | **\$0** *(optional consumer CLI plan at user's discretion)* | Complex multi-app workflows, *"Open Paint and draw something"*, deep code/file analysis, or automatic fallback escalation if Tier 2 stalls after 2 attempts. |
 
-**Acceptance** — Test two similar windows, focus changes, resizing, closure,
-process restart, protected fields, an intervening password manager and an expired
-ID. Cover a dummy vault with an unrelated app, capture the bound target locally
-and verify the masked area stays black before and after moving the covering
-window. Verify the correct control acts, rejected requests send no wider frame
-and UIA-only requests transmit no pixels. Confirm the result locally.
+### Isle-Inspired CLI & Diagnostics Best Practices (from `zickrian/isle`)
+* **3-Minute Warm Keep-Alive:** Keep the `agy` subprocess warm during active work and for **3 minutes afterward** for instant follow-ups; after 3 minutes idle, shut it down cleanly to **0% CPU** and free RAM.
+* **Auto-Discovery:** Locate CLI binaries automatically from `PATH`, `npm`, `nvm`, `pnpm`, `bun`, and standalone installers, inheriting existing login/env.
+* **UIA-First Payloads:** Send compact numbered UI Automation element trees (`win/ax.rs`) first; attach screenshots only when visual context is required.
+* **Built-In `--doctor` Command:** One-click/CLI health check verifying microphone, STT engine, GPU/CPU, installed CLI binaries, API connectivity, and sign-in status.
+* **Keyboard-First Approvals:** Confirmation cards support **`Enter`** (Approve/Run) and **`Esc`** (Deny/Stop).
 
-## Phase 5 — Make the cursor and badges click-through
+---
 
-**Why** — The main arrow currently handles mouse clicks. It can intercept the
-click meant for the application below it.
+## 5. UI & UX Design Specification (Right-Edge Dock + Raycast/iOS Settings)
 
-- In `win/app.rs`, make the layered main arrow and numbered badges transparent
-  to input without taking focus. Keep Talk and Stop accessible in separate
-  controls and by keyboard. Keep confirmation cards interactive.
-- In [motion.rs](../clients/windows/src/motion.rs), animate a spring on a
-  separate rendering schedule. Retarget smoothly, offer reduced motion and
-  never wait for animation to finish before dispatching an authorized action.
-- Anchor badges to the same snapshot and physical coordinates as the UIA table.
-  Handle monitor offsets, per-monitor DPI and label collisions. Clear badges on
-  cancellation or snapshot changes. Keep overlays out of shared frames.
+Because the top-center bezel is reserved for **Isle Notch (`zickrian/isle`)**, A.R.G.U.S. anchors to the **right edge of the screen**, matching Isle's smooth iOS obsidian-glass aesthetic.
 
-**Acceptance** — Click, scroll and drag through the arrow and badges at **100%,
-125% and 150%** scaling and across mixed-DPI displays. Check alignment, focus,
-legibility and retargeting. Compare T5 − T3 with motion enabled and disabled.
+### 5.1 Visual Theme Tokens
+* **Theme Modes:** **Black**, **Glass** (blurred background with smoked-glass opacity slider), and **Clear Glass**.
+* **Primary Surface:** `rgba(12, 12, 16, 0.82)` + `backdrop-filter: blur(28px) saturate(160%)`.
+* **Outer Hairline Border:** `1px solid rgba(255, 255, 255, 0.24)` — shifts by state: Idle (white), Listening (`#38BDF8`), AI Working (`#A78BFA`), Danger/Stop/Confirmation (`#EF4444`/amber), Safe/Done (`#22C55E`).
+* **Inner Bento Sub-Cards:** `rgba(255, 255, 255, 0.05)` fill, `1px solid rgba(255, 255, 255, 0.08)` border, `14px` border radius.
+* **Typography:** `Inter` / `Segoe UI Variable`, `#FFFFFF` primary, `rgba(255, 255, 255, 0.58)` secondary, `font-variant-numeric: tabular-nums`.
+* **Zero-Frame-At-Rest Spring Physics:** `cubic-bezier(0.22, 1, 0.36, 1)` (`220–260 ms`), ticking only while moving (`0 fps` / `0%` CPU at rest).
 
-## Phase 6 — Embed settings in a native window
+### 5.2 Morphing States (Right-Edge Docked)
+1. **Idle Dot (`~28 × 28 px`):** Minimal circular obsidian/glass orb tucked `8 px` from the right edge (vertically draggable). Quiet startup state (no Settings popup). Auto-hides with click-through in fullscreen videos/games.
+2. **Hover Vertical Pill (`~48 × 240 px`):** Smoothly stretches vertically on hover into an iOS icon stack: **Mic / Ask**, **Calendar**, **Gmail**, **GitHub**, **PDF Notes**, **Activity**, and **Settings**. Handles pointer re-entry mid-collapse; ~300 ms mouse-leave debounce.
+3. **Active Voice / Agent Strip (`~260 × 56 px` pop-out):** Triggered by `Ctrl+Shift+Space` or voice. Live waveform, streaming transcript, instant Tier 1 answers (`= 4`, `Opened Zed`), active tier badge, and red **Stop (`Esc×2`)** button (`< 200 ms`).
+4. **Flyout Control Panel (`~360 × 440 px`):** Slides left (`8 px` gap) for **Calendar**, **Gmail**, **GitHub**, **Activity**, or the **PDF Markdown Notes Drawer**.
+5. **Safety Confirmation Card (`~320 × 120 px`):** Amber/red hairline for send, delete, purchase, login, or password-field actions. Supports **`Enter`** (Approve) and **`Esc`** (Cancel).
 
-**First deliverable** — Show a mockup and wait for approval before coding.
+### 5.3 Raycast / iOS-Style Settings UI (5 Instant-Apply Tabs)
+1. **General & Dock:** Theme mode (Black / Glass / Clear Glass) + smoke slider, right-edge position, hover dwell delay, fullscreen auto-hide, quiet startup, global hotkey (`Ctrl+Shift+Space`).
+2. **Assistant & Models:** Live orb/cursor preview, 3-Tier Router config, auto-detected CLIs (`agy`, Claude Code, Codex) with sign-in status, API keys (NVIDIA NIM / Gemini / OpenAI via Windows Credential Manager), effort level (`low`/`medium`), and **3-minute warm keep-alive** toggle.
+3. **Voice:** Microphone picker, STT engine (Zipformer / Nemotron), language (English / Hindi / Hinglish), wake word, TTS voice, and one-click **`Run Diagnostics`** (`--doctor`).
+4. **Modules & Pages:** Toggle switches and reorder controls for icons in the right-edge vertical pill + MCP server status.
+5. **Privacy & Safety:** Non-bypassable safety gates, opt-in screen/text reading toggles, password-manager blackout, hide dock during screen share, and one-click **Clear Conversation**.
 
-| Page | Controls to show in the mockup |
-| --- | --- |
-| General | Startup, tray, keyboard shortcuts and reduced motion |
-| Voice | Input and output devices, live level, talk modes, playback and interruption |
-| Model | Local or hosted provider, model, connection status and cost disclosure |
-| Privacy | Current target, sharing scope, approval rules and diagnostics |
+### 5.4 Windows / WebView2 Engineering Requirements
+* Borderless topmost Win32 host (`WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`) with transparent **WebView2** (`DefaultBackgroundColor = transparent`).
+* **Tight Dynamic HWND Resizing:** `28 × 28 px` when idle so transparent regions never block right-edge scrollbars.
+* **Capture Exclusion:** `SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)`.
+* **Event-Driven Updates:** Replace `settings_ui.rs`'s 350 ms HTTP polling with `PostWebMessageAsJson`.
 
-Replace the separate Edge app and 350 ms HTTP polling in
-[settings_ui.rs](../clients/windows/src/settings_ui.rs) with embedded WebView2
-hosted by Rust. Load bundled content, validate messages and publish state changes
-as events. Keep sensitive values out of page state. Preserve existing preferences,
-keyboard navigation, accessible labels and a visible Stop control.
+---
 
-**Acceptance** — Check that repeated opening reuses one window, changes persist,
-offline and missing-runtime errors are understandable, and events reach the UI
-without a polling loop. Confirm settings never obstruct Stop or approval.
+## 6. Productivity Connectors (MCP Client) & PDF Study Companion
 
-## Phase 7 — Verify an installable MSI and prepare signing
+### 6.1 MCP Client (GitHub, Google Calendar, Gmail)
+* Python **MCP Client Manager** using `modelcontextprotocol/python-sdk` (local `stdio` + remote `Streamable HTTP`) configured via JSON.
+* **GitHub:** Official remote read-only MCP (`https://api.githubcopilot.com/mcp/readonly`).
+* **Google Calendar:** Official Google Calendar MCP (`calendarmcp.googleapis.com`, Personal Mode OAuth).
+* **Gmail:** Open-source Gmail/Workspace MCP server.
+* **Safety:** Read-only scopes by default; every write action routes through `safety/gate.py` and triggers the `Enter`/`Esc` confirmation card.
 
-Use [build-msi.ps1](../clients/windows/packaging/build-msi.ps1),
-[check-msi.ps1](../clients/windows/packaging/check-msi.ps1) and the Windows job
-in [release.yml](../.github/workflows/release.yml). Plan optional Authenticode
-signing for the project executables before packaging and the MSI afterwards.
-Timestamp and verify signatures. Keep credentials in the protected release
-environment. Label unsigned development builds, and fail on partial signing
-configuration or failed verification. Obtain approval before credential use.
-A signature identifies the publisher. Check [SmartScreen reputation](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation)
-on a clean system because new signed files can still trigger warnings.
+### 6.2 PDF Study & Side-by-Side Notes Companion
+* Extract text programmatically (never mouse drag-select across zoom levels), summarize via Tier 2, and add standard PDF underline/highlight annotations via **PyMuPDF** (`page.search_for(..., quads=True)` + `add_underline_annot` / `add_highlight_annot`).
+* Save safely to a sibling copy (`*_annotated.pdf`) to prevent corrupting locked files.
+* Render editable bullet-point notes in the right-edge **Markdown Notes Drawer** saved as plain `.md` files.
+* **Licensing note:** PyMuPDF is AGPL-3.0 unless commercially licensed; review compatibility before bundling into any public MIT MSI (see [NOTICE.md](../NOTICE.md)).
 
-**Acceptance checklist to deliver with the tested build**
+---
 
-- On clean Windows without developer tools, record the installer hash, version,
-  signature and prompts. Verify install, both Start menu shortcuts, PATH,
-  bundled brain, settings, offline demo, Stop and a fresh request.
-- Check upgrade, uninstall and reinstall, including shortcut and PATH cleanup.
-  Keep personal data separate from disposable test profiles.
-- On a real user's hardware, check permission denial and recovery, a human
-  saying “Open Notepad”, the recognized text or live intent, one verified window
-  and audible playback. Interrupt a reply and cancel a queued second action.
-  Test rejection of a simulated sensitive action and inspect redacted logs.
-- Report every item as passed, failed or unverified with its environment and
-  timings. A compiled binary, fixture or synthesized voice alone cannot establish
-  human microphone, screen, cursor, speaker or latency acceptance.
+## 7. Latency & Measurement Contract (Measure, Never Assume)
 
-## Windows workflow coverage
+| Metric | Target | Measurement Formula |
+| :--- | :--- | :--- |
+| **Local Emergency Stop** | **< 200 ms** | Stop trigger → all queued actions cancelled and held input released |
+| **Simple Local Command** | **< 500 ms** (Rust execution < 100 ms) | `T5 - T0` / `T6 - T0` |
+| **Tool Call to UI Click** | **< 50 ms** (decoupled from 250–300 ms visual cursor spring) | `T5 - T3` |
+| **Speech End to Cloud Action** | **~1 s** | `T5 - T0` |
 
-[ci.yml](../.github/workflows/ci.yml) supports manual runs on a selected branch,
-pull requests and pushes to `main`. Its Windows jobs cover Python, Rust, desktop
-fixtures and an MSI install/uninstall. The general MSI job omits `-CheckDesktop`.
+Use a monotonic Rust clock and a request ID. Markers: **T0** last voiced input sample (or submit time) · **T1** endpoint detected · **T2** final transcript · **T3** tool request received · **T4** validation/approval complete · **T5** OS action dispatched · **T6** result visibly verified · **T7** first reply audio submitted to WASAPI. Always report **sample count, median, P95, failure rate, cancellations, and cold vs. warm** separately.
 
-[windows-desktop-build.yml](../.github/workflows/windows-desktop-build.yml)
-includes the packaged `-CheckDesktop` test. Its push filter currently selects only
-`windows/native-desktop-integration`. In a later approved workflow change, add
-explicitly chosen integration branches or a pull request trigger. Keep manual
-dispatch and ensure the workflow also exists on the fork's default branch,
-as required by [GitHub's manual run rules](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow).
-Validate the chosen trigger and commit SHA on Windows. Branch filters cannot
-restore a disabled Actions service.
+---
+
+## 8. Master Phase Roadmap & 4-Week Sprint Plan
+
+| Phase | Target Week | Scope & Exit Criteria | Status |
+| :--- | :--- | :--- | :--- |
+| **Phase 0** | Pre-sprint | Read-only repository, voice, UI, CI, and latency audit | **Complete** |
+| **Phase 1** | Week 1 | Upstream `v0.3.1` (`3d37d8b`) merge onto `67ae321`, safety fixes preserved, clean transfer to standalone `harshwardhan1507/argus` (`main`) with updated CI triggers | **Complete** *(awaiting user OK to start Phase 2)* |
+| **Phase 2** | Week 1 | Allowlist scrub of `telemetry.jsonl`, diagnose & fix packaged `fake:demo` timeout root cause, repair `check-desktop.ps1`, unify `< 200 ms` local Stop (`stop_request` + `Client::run_queue`), quiet startup (no Edge popup; `Ctrl+Shift+Space` active immediately) | Planned |
+| **Phase 3** | Week 2 | 3-Tier Auto-Router: Tier 1 `jarvis.rs` (dynamic app/file launcher unified with `Client::open`, math, media keys, screenshots), Tier 2 NVIDIA NIM / Gemini Live streaming WASAPI audio (`Client::pump` binary audio), Tier 3 `agy` CLI (`--effort low`, `--json-schema`, `--print-timeout`, 3-min warm keep-alive), `--doctor`, `"2 + 2"` & `"Write 1, 2, 3 in Notepad"` gates | Planned |
+| **Phase 4** | Week 2 | Fix Background targeting (`resolve_target` / `no_target_app`), newest-frame-only capture with frame-age telemetry & vault-masking tests, local-first numbered UIA controls (`win/ax.rs`) | Planned |
+| **Phase 5** | Week 2 | Remove corner sweep fallback, click-through (`WS_EX_TRANSPARENT`) spring cursor decoupled from `< 50 ms` execution, numbered control badges, 100%/125%/150% mixed-DPI verification | Planned |
+| **Phase 6** | Week 3 | Mockup approval first → Right-edge dot/hover pill/flyout + 5-tab Raycast/iOS WebView2 Settings UI (`PostWebMessageAsJson`, tight HWND resizing, `WS_EX_NOACTIVATE`, `WDA_EXCLUDEFROMCAPTURE`), modularize `win/app.rs` | Planned |
+| **Phase 7** | Week 4 | Build & verify `Freefall-windows-x64.msi` (or rebranded A.R.G.U.S. MSI), optional secret-gated Authenticode signing + [SmartScreen reputation](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation) check, clean-install & human voice acceptance checklist | Planned |
+| **Phase 8** | Weeks 3–4 | Python MCP Client (GitHub readonly, Google Calendar, Gmail) glass briefing cards, PyMuPDF PDF Study Companion + right-edge Markdown Notes drawer, and A.R.G.U.S. persona/wake-word polish | Planned *(stretch-scoped after core Phases 2–5)* |
+
+---
+
+## 9. Windows Workflow Coverage
+
+* [ci.yml](../.github/workflows/ci.yml) triggers on `push` to `main`, `pull_request`, and `workflow_dispatch`. Covers Python, Rust, desktop fixtures, security scans, and MSI install/uninstall (without `-CheckDesktop`).
+* [windows-desktop-build.yml](../.github/workflows/windows-desktop-build.yml) lives on `main` and triggers on `push` to `main` and `phase*/**`, `pull_request`, and `workflow_dispatch`. Runs native desktop build/tests and the packaged MSI `-CheckDesktop` smoke test.

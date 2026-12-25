@@ -328,3 +328,13 @@ pwsh clients/windows/packaging/build-msi.ps1 -HostPython python
 
 For the optional Windows offline speech pack, local model setup and measured
 voice diagnostics, see [Windows voice diagnostics](../../docs/windows-voice-diagnostics.md).
+
+## Planned A.R.G.U.S. scope (not yet implemented)
+
+The canonical engineering specification, hard guardrails, latency targets (`T0–T7`), and phase roadmap live in [docs/windows-roadmap.md](../../docs/windows-roadmap.md). Summary of planned phases for `freefall-app`:
+
+- **Phase 2 (Reliability & Privacy):** Quiet startup to system tray + right-edge dot/cursor (no auto-opened Settings popup; `Ctrl+Shift+Space` active immediately), telemetry allowlist scrubbing, root-cause fix for the packaged `fake:demo` timeout, repaired `check-desktop.ps1`, and unified `< 200 ms` local Stop (`stop_request` + `Client::run_queue`).
+- **Phase 3 (3-Tier Auto-Router & Live Voice):** Expanded Tier 1 `jarvis.rs` (dynamic app/file launching unified with `Client::open`, embedded math, media keys, screenshots), Tier 2 fast free APIs (NVIDIA NIM / Gemini Live streaming WASAPI audio), Tier 3 `agy` CLI with 3-minute warm keep-alive, and `--doctor` diagnostics.
+- **Phases 4–5 (Targeting & Cursor):** Foreground window binding in `resolve_target`, local-first numbered UI Automation controls, newest-frame-only capture with password-manager masking, click-through (`WS_EX_TRANSPARENT`) spring cursor decoupled from `< 50 ms` execution, and 100%/125%/150% DPI verification.
+- **Phase 6 (Right-Edge Dock & WebView2 Settings):** Right-edge idle dot → hover vertical pill → flyout cards + 5-tab Raycast/iOS instant-apply Settings UI (mockup approval required first), replacing Edge `--app` and 350 ms HTTP polling with `PostWebMessageAsJson`, tight HWND resizing, and `WDA_EXCLUDEFROMCAPTURE`.
+- **Phases 7–8 (MSI, Signing, MCP & PDF Companion):** Clean MSI install & optional secret-gated Authenticode signing; Python MCP Client (`modelcontextprotocol/python-sdk`) for GitHub (read-only), Google Calendar and Gmail; PyMuPDF underline/highlight PDF Study Companion with right-edge Markdown notes drawer (reviewing AGPL-3.0 licensing before public bundling); and A.R.G.U.S. persona/wake-word polish.

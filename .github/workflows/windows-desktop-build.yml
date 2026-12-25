@@ -1,7 +1,8 @@
 name: Windows desktop integration
 on:
   push:
-    branches: [windows/native-desktop-integration]
+    branches: [main, "phase*/**"]
+  pull_request:
   workflow_dispatch:
 permissions:
   contents: read

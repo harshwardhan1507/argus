@@ -16,7 +16,8 @@ make build-clients      # release binaries
 ```
 
 The Windows client's real backends, its fixture app, end-to-end test and MSI
-packaging: `windows/README.md`.
+packaging: `windows/README.md`. The A.R.G.U.S. Windows blueprint, phase
+roadmap, and guardrails: `../docs/windows-roadmap.md`.
 
 In Guide mode, Windows and Linux show plain v1 drawing instructions
 (`circle`, `arrow`, `highlight` and `clear`) as text in the terminal. Coordinates

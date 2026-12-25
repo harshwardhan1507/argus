@@ -1,12 +1,8 @@
 # Windows desktop integration
 
-See the [Windows roadmap for Phases 2–7](windows-roadmap.md) for planned
-work, safety requirements and how to measure latency on Windows.
+See the [A.R.G.U.S. Windows Master Engineering Blueprint & Roadmap](windows-roadmap.md) for the canonical planned scope (Phases 1–8), 3-tier auto-router, right-edge WebView2 dock & 5-tab Settings UI, MCP Client connectors, PDF Study Companion, safety/privacy rules, and latency measurement contract.
 
-This branch integrates the native Windows application from upstream PR #930
-with upstream v0.3.1 at `3d37d8b`. It preserves that proposal's authorship and the existing
-Windows capture, UI Automation, private-target, frame-mapping and input
-backends. It is a development build, not an official released installer.
+> **Repository note:** `harshwardhan1507/argus` (`main`) continues from the Phase 1 merge of native Windows desktop integration (upstream PR #930 / checkpoint `67ae321`) with upstream `walidboulanouar/freefall` v0.3.1 (`3d37d8b`). It preserves that proposal's authorship and the existing Windows capture, UI Automation, private-target, frame-mapping and input backends. It is a development build, not an official released installer of upstream Freefall.
 
 The desktop app has an ask window, mode selector, model/key setup, private
 app selection, task history, action confirmation cards, a tray icon,
@@ -58,18 +54,38 @@ the Mac's Live/realtime UI. Real microphone, UIA targeting, DPI, task stop,
 speech and installation checks must be completed on the destination PC
 before this development build is treated as ready for everyday use.
 
-## Current code paths
+## Current code paths and known planned changes
 
+- `clients/windows/src/win/app.rs` currently owns lifecycle, tray, hotkeys,
+  workers, rendering, settings, routing and cancellation; Phase 2 covers quiet
+  startup (no auto-opened Settings popup, `Ctrl+Shift+Space` active immediately)
+  and unifying `stop_request` with `Client::run_queue` (`< 200 ms` Stop without
+  the 250 ms `TIMER_WATCHDOG`). Phase 4 fixes `resolve_target` ignoring the
+  remembered foreground window. Phase 6 begins modularizing this file.
 - `clients/windows/src/fsm.rs` uses request IDs to reject stale updates and
   records stage durations. Treat `%LOCALAPPDATA%\Freefall\telemetry.jsonl`
-  and `GET /api/telemetry` as sensitive. They may contain user requests.
-  Do not upload them. Phase 2 covers safe diagnostics and cancellation.
+  and `GET /api/telemetry` as sensitive. They may contain user requests or
+  replies. Do not upload them. Phase 2 replaces free-form logging with a
+  strict allowlist scrubbed at write time.
 - `clients/windows/src/jarvis.rs` recognizes simple commands such as
-  `open notepad` locally when the current mode allows it. Other requests
-  go to the configured planner. End-to-end latency still needs measurement.
+  `open notepad` and `open spotify` locally (`launch` via `ShellExecuteW`).
+  Phase 3 expands this into Tier 1 of the 3-tier auto-router (dynamic Windows
+  app/file launcher, math, media keys, screenshots) unified with `Client::open`
+  in `clients/core/src/session.rs`.
+- `clients/windows/src/settings_ui.rs` currently serves a local HTTP page in
+  Microsoft Edge `--app` mode with 350 ms polling. Phase 6 replaces it with
+  embedded transparent WebView2 (right-edge idle dot, hover vertical pill,
+  flyout cards, 5-tab instant-apply Settings UI) using `PostWebMessageAsJson`
+  and `WDA_EXCLUDEFROMCAPTURE`.
 - `clients/windows/src/win/ground.rs` uses window bounds and UI Automation
   to look for a visible result. `clients/windows/src/motion.rs` defines
-  the current Bézier animation for the cursor.
+  the current Bézier animation for the cursor; Phase 5 drives it strictly from
+  verified UIA targets with click-through (`WS_EX_TRANSPARENT`) rendering and
+  numbered control badges.
 - The microphone path feeds voice activity detection, the waveform and the
   local speech worker. See [voice diagnostics](windows-voice-diagnostics.md)
-  for earlier experiments and their limits.
+  for earlier experiments, hardware measurements, and Phase 3 streaming plans.
+- Planned Phase 8 additions (not yet implemented): Python MCP Client manager
+  (`modelcontextprotocol/python-sdk`) for GitHub (read-only), Google Calendar
+  and Gmail, and a PyMuPDF-based PDF Study & Markdown Notes Companion. See
+  [windows-roadmap.md](windows-roadmap.md).
