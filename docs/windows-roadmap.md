@@ -10,7 +10,7 @@
 **Status:** **Phase 1 & standalone repo transfer complete. Phases 2–8 are planned.** Each phase requires explicit user approval before implementation begins.  
 **Last Updated:** December 25, 2026  
 
-> **Canonical Specification Notice:** This document is the single source of truth for A.R.G.U.S.'s planned feature scope, architecture, guardrails, and phase roadmap. Symbol names are used instead of brittle line numbers so references remain valid across git branches and upstream merges. Other Windows docs link here rather than duplicating this specification.
+> **Canonical Specification Notice:** This document is the single source of truth for A.R.G.U.S.'s planned feature scope, architecture, guardrails, and phase roadmap. Symbol names are used instead of brittle line numbers so references remain valid across git branches and upstream merges. For the visual Obsidian-linked knowledge vault, open [`docs/argus-vault/`](argus-vault/00%20-%20Home%20(MOC).md).
 
 > **Privacy Warning for This Baseline:** Keep real password managers closed and use synthetic data for screen tests. After the pinned `3d37d8b` merge, upstream [`98c9b94`](https://github.com/walidboulanouar/freefall/commit/98c9b94ebe03bff926fb18f60092273ea39835f6) corrected how Private mode masks a target vault when another app covers it. Private capture omits the covering app, so the visible desktop alone cannot determine which pixels to hide. Review that fix separately before using real data.
 

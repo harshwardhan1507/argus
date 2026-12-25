@@ -6,6 +6,7 @@
 > This repository (`harshwardhan1507/argus`) is an **independent standalone project** and is **not** an official release of `walidboulanouar/freefall`. See [`NOTICE.md`](NOTICE.md) for full attribution.
 
 - **Windows Blueprint & Phase Roadmap:** [`docs/windows-roadmap.md`](docs/windows-roadmap.md)
+- **A.R.G.U.S. Obsidian Vault (open directly in Obsidian):** [`docs/argus-vault/00 - Home (MOC).md`](docs/argus-vault/00%20-%20Home%20(MOC).md)
 - **Windows Integration Notes:** [`docs/windows-desktop-integration.md`](docs/windows-desktop-integration.md)
 - **Voice Diagnostics & Measurements:** [`docs/windows-voice-diagnostics.md`](docs/windows-voice-diagnostics.md)
 - **Windows Client & Packaging:** [`clients/windows/README.md`](clients/windows/README.md)
