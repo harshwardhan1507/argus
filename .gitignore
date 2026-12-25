@@ -1,8 +1,7 @@
 .venv/
 __pycache__/
 *.pyc
-.env
-.env.*
+.env*
 !.env.example
 *.log
 telemetry.jsonl
@@ -23,6 +22,9 @@ app.txt
 temp_*.jpg
 tmp_*.jpg
 capture_*.jpg
+temp_*.jpeg
+tmp_*.jpeg
+capture_*.jpeg
 *.tmp
 .DS_Store
 Thumbs.db

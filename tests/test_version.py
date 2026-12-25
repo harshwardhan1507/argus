@@ -1,15 +1,13 @@
 """One version for a release: every copy matches pyproject.toml, and the Release
 workflow refuses a tag that does not. A copy that lags makes a release that
-reports the wrong version (freefall --version, the MSI, the Mac updater)."""
+reports the wrong version (freefall --version, the MSI)."""
 
 from __future__ import annotations
 
-import plistlib
 import re
 import tomllib
 from pathlib import Path
 
-import pytest
 
 import freefall
 
@@ -34,24 +32,6 @@ def test_the_client_crates_and_their_lock_entries_carry_it():
     assert {name: VERSION for name in ours} == ours
 
 
-def test_the_mac_app_carries_it():
-    plist = ROOT / "app" / "Resources" / "Freefall-Info.plist"
-    if not plist.exists():
-        pytest.skip("no Mac app in this tree")
-    assert plistlib.loads(plist.read_bytes())["CFBundleShortVersionString"] == VERSION
-
-
-def test_the_mac_app_shows_it_in_settings():
-    swift = ROOT / "app" / "Sources" / "FreefallCore" / "Protocol.swift"
-    if not swift.exists():
-        pytest.skip("no Mac app in this tree")
-    text = swift.read_text(encoding="utf-8")
-    assert re.findall(r'public static let version = "([^"]+)"', text) == [VERSION]
-    # The hello's client name carries MAJOR.MINOR only.
-    major_minor = ".".join(VERSION.split(".")[:2])
-    assert re.findall(r'public static let clientName = "Freefall\.app/([^"]+)"', text) == [major_minor]
-
-
 def test_the_msi_build_defaults_to_it():
     script = (ROOT / "clients" / "windows" / "packaging" / "build-msi.ps1").read_text(encoding="utf-8")
     m = re.search(r'\[string\] \$Version = "([^"]+)"', script)
@@ -68,6 +48,6 @@ def test_the_release_workflow_refuses_a_tag_for_another_version():
     job = re.search(r"(?ms)^  version:\n(.*?)(?=^  [\w-]+:\n)", text)
     assert job, "no version job in release.yml"
     assert "pyproject.toml" in job.group(1) and "GITHUB_REF_NAME" in job.group(1)
-    for build in ("dmg", "appimage", "msi"):
-        m = re.search(rf"(?ms)^  {build}:\n(.*?)(?=^  [\w-]+:\n)", text)
-        assert m and re.search(r"^    needs: \[?version\]?$", m.group(1), re.M), f"{build} must need version"
+    build = "msi"
+    m = re.search(rf"(?ms)^  {build}:\n(.*?)(?=^  [\w-]+:\n)", text)
+    assert m and re.search(r"^    needs: \[?version\]?$", m.group(1), re.M), f"{build} must need version"

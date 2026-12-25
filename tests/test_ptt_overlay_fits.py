@@ -1,7 +1,7 @@
 """#544: every push-to-talk error fits the app's 40-character overlay, whole.
 
-The Mac overlay shows an `audio` error's message only when it fits
-(CompanionNotice.limit); a longer one is replaced by "I could not hear that",
+The client protocol carries an `audio` error's message only when it fits
+(OVERLAY_CHARS); a longer one is replaced by "I could not hear that",
 which hides the cause. So each message the brain sends for push to talk is the
 whole hint in at most 40 characters, and the longer reason goes to brain.log.
 """
@@ -21,13 +21,7 @@ from freefall.server import session as session_mod
 from freefall.server.session import OVERLAY_CHARS, Session
 
 VOICED = b"\x00\x10\x00\xf0" * 8000  # speech-like PCM16, not silence
-LIMIT = 40  # app/Sources/FreefallCore/CompanionNotice.swift: limit
-
-
-def test_overlay_limit_matches_the_app():
-    swift = open("app/Sources/FreefallCore/CompanionNotice.swift").read()
-    assert f"public static let limit = {LIMIT}" in swift
-    assert OVERLAY_CHARS == LIMIT
+LIMIT = OVERLAY_CHARS
 
 
 def _listen(cfg, monkeypatch, stt=None, start=None, capsys=None):

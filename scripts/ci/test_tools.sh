@@ -6,7 +6,7 @@ cd "$(dirname "$0")/../.."
 check() {
   target=$1
   expected=$2
-  plan=$(make --no-print-directory -n CARGO=cargo TOOLCHAIN_BIN=/unused "$target")
+  plan=$(make --no-print-directory -n CARGO=cargo "$target")
   tools=$(printf '%s\n' "$plan" | awk '$1 == "scripts/ci/tools.sh" { print (NF == 1 ? "all" : $2) }' | LC_ALL=C sort | paste -sd ' ' -)
   if [ "$tools" != "$expected" ]; then
     echo "$target requested [$tools], expected [$expected]" >&2
