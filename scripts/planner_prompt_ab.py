@@ -57,12 +57,16 @@ def ref_prompt_module(ref: str, where: Path = SCRATCH):
     """brain/prompt.py as it is at `ref`, imported next to this checkout's."""
     import freefall.brain  # noqa: F401  (the package the module's relative imports resolve in)
 
-    text = subprocess.run(
+    result = subprocess.run(
         ["git", "-C", str(ROOT), "show", f"{ref}:src/freefall/brain/prompt.py"],
         capture_output=True,
-        text=True,
-        check=True,
-    ).stdout
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    if result.returncode:
+        raise RuntimeError(f"Could not read the planner prompt at {ref!r}: {result.stderr.strip()}")
+    text = result.stdout
     where.mkdir(parents=True, exist_ok=True)
     path = where / "prompt_ref.py"
     path.write_text(text, encoding="utf-8")
