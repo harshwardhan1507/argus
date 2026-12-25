@@ -4,6 +4,14 @@
 The baseline is the Phase 1 merge of Windows checkpoint `67ae321` and upstream
 v0.3.1 at `3d37d8b`. File references use symbols so they survive line changes.
 
+**Privacy warning for this baseline** — Keep real password managers closed and
+use synthetic data for screen tests. After the pinned merge, upstream
+[`98c9b94`](https://github.com/walidboulanouar/freefall/commit/98c9b94ebe03bff926fb18f60092273ea39835f6)
+corrected how Private mode masks a target vault when another app covers it.
+Private capture omits the covering app, so the visible desktop alone cannot
+determine which pixels to hide. Review that fix separately before using real
+data. This roadmap does not change the pinned code.
+
 ## Design rules
 
 - Keep the Windows client native Rust. Use Win32 for windows and input, WASAPI
@@ -138,8 +146,10 @@ capture must never be an implicit recovery path for restricted modes.
 
 **Acceptance** — Test two similar windows, focus changes, resizing, closure,
 process restart, protected fields, an intervening password manager and an expired
-ID. Verify the correct control acts, rejected requests send no wider frame and
-UIA-only requests transmit no pixels. Confirm the result locally.
+ID. Cover a dummy vault with an unrelated app, capture the bound target locally
+and verify the masked area stays black before and after moving the covering
+window. Verify the correct control acts, rejected requests send no wider frame
+and UIA-only requests transmit no pixels. Confirm the result locally.
 
 ## Phase 5 — Make the cursor and badges click-through
 
