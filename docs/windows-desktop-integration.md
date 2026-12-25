@@ -1,7 +1,10 @@
 # Windows desktop integration
 
+See the [Windows roadmap for Phases 2–7](windows-roadmap.md) for planned
+work, safety requirements and how to measure latency on Windows.
+
 This branch integrates the native Windows application from upstream PR #930
-with current main. It preserves that proposal's authorship and the existing
+with upstream v0.3.1 at `3d37d8b`. It preserves that proposal's authorship and the existing
 Windows capture, UI Automation, private-target, frame-mapping and input
 backends. It is a development build, not an official released installer.
 
@@ -53,12 +56,20 @@ Remaining compatibility limits must stay visible: this does not implement
 the Windows ChatGPT-plan ownership check, the Mac update system or all of
 the Mac's Live/realtime UI. Real microphone, UIA targeting, DPI, task stop,
 speech and installation checks must be completed on the destination PC
-Before this development build is treated as ready for everyday use.
+before this development build is treated as ready for everyday use.
 
-## Low-Latency Grounded Architecture (Overhaul)
+## Current code paths
 
-- **Centralized FSM (`clients/windows/src/fsm.rs`):** 13-state machine (`Idle` through `Completed`/`Failed`/`Cancelled`) with monotonically increasing `req_id` to drop stale events, per-state timeout watchdog (`TIMER_WATCHDOG`), and structured JSONL telemetry (`%LOCALAPPDATA%\Freefall\telemetry.jsonl`, also served at `GET /api/telemetry`).
-- **Hybrid Intent Router (`clients/windows/src/jarvis.rs`):** Matches deterministic commands (`open chrome`, `open notepad`, `search ...`, `minimize`/`maximize`/`close window`) in `< 1 ms` with zero hardcoded coordinates; complex or compound tasks route to `agy:default`.
-- **UI Grounding & Closed-Loop Verification (`clients/windows/src/win/ground.rs`):** Uses DPI-aware Win32 DWM bounds (`DWMWA_EXTENDED_FRAME_BOUNDS`) and Windows UI Automation (`Shell_TrayWnd` taskbar lookup) to verify newly opened visible windows (including Chrome profile-picker detection).
-- **Cubic Bézier Cursor Motion (`clients/windows/src/motion.rs`):** Distance-scaled duration (180–620 ms), cubic ease-in-out, multidirectional arc trajectories, velocity continuity on mid-flight retargeting, frame-rate-independent delta-time sampling, and collision-avoiding upper title-bar anchor placement.
-- **Voice capture and dictation:** A shared-mode microphone stream feeds voice activity detection, diagnostics, the waveform, and the local speech worker. Voice capture and simple local commands can run while the brain starts. [Live tests and timeout audit](windows-voice-diagnostics.md).
+- `clients/windows/src/fsm.rs` uses request IDs to reject stale updates and
+  records stage durations. Treat `%LOCALAPPDATA%\Freefall\telemetry.jsonl`
+  and `GET /api/telemetry` as sensitive. They may contain user requests.
+  Do not upload them. Phase 2 covers safe diagnostics and cancellation.
+- `clients/windows/src/jarvis.rs` recognizes simple commands such as
+  `open notepad` locally when the current mode allows it. Other requests
+  go to the configured planner. End-to-end latency still needs measurement.
+- `clients/windows/src/win/ground.rs` uses window bounds and UI Automation
+  to look for a visible result. `clients/windows/src/motion.rs` defines
+  the current Bézier animation for the cursor.
+- The microphone path feeds voice activity detection, the waveform and the
+  local speech worker. See [voice diagnostics](windows-voice-diagnostics.md)
+  for earlier experiments and their limits.
