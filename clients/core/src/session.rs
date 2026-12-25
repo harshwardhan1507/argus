@@ -305,6 +305,10 @@ impl<T: Transport> Client<T> {
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
     }
 
+    pub fn send_text_at(&mut self, text: &str, pointer: Option<[f64; 2]>) -> Result<(), String> {
+        self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text, "pointer": pointer }))
+    }
+
     /// Capture and send one frame if the scope allows it, then the target's
     /// element table (Private mode). Returns whether a frame was sent.
     pub fn capture_once(&mut self) -> Result<bool, String> {

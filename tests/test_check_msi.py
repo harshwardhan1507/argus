@@ -321,7 +321,12 @@ def test_the_build_links_the_c_runtime_in_and_checks_the_client():
     script = (ROOT / "clients/windows/packaging/build-msi.ps1").read_text(encoding="utf-8")
     flags = re.search(r'\$env:RUSTFLAGS = "([^"]*)"', script).group(1)
     assert "-C target-feature=+crt-static" in flags
-    copied = script.index('-Destination (Join-Path $Stage "bin")')
-    check = script.index('check_msi.py") imports (Join-Path $Stage "bin\\freefall-windows.exe")')
-    assert copied < check < script.index("4/4 MSI")
-    assert 'throw "the client needs a Visual C++ runtime DLL' in script[check:]
+    staging = re.search(r'(?ms)^foreach \(\$Exe in ([^)]+)\) \{\n(.*?)^\}', script)
+    assert staging is not None
+    assert set(re.findall(r'"([^"]+)"', staging[1])) == {"freefall-windows.exe", "freefall-app.exe"}
+    assert staging.start() < script.index("4/4 MSI")
+    body = staging[2]
+    copied = body.index('release\\$Exe") -Destination (Join-Path $Stage "bin")')
+    check = body.index('check_msi.py") imports (Join-Path $Stage "bin\\$Exe")')
+    assert copied < check
+    assert 'if ($LASTEXITCODE -ne 0) { throw "$Exe needs a Visual C++ runtime DLL' in body[check:]

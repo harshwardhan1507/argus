@@ -4,10 +4,12 @@
 pub mod app;
 pub mod ax;
 pub mod capture;
+pub mod ground;
 pub mod input;
 pub mod jpeg;
 pub mod monitor;
 pub mod probe;
+mod voice;
 
 use freefall_client_core::backend::Backends;
 use freefall_client_core::privacy::TargetBinding;
@@ -54,3 +56,6 @@ pub fn backends(target: Option<TargetBinding>, background: bool) -> Result<Backe
         probe: Box::new(probe::WinProbe),
     })
 }
+mod sherpa;
+mod streaming;
+mod speaker;

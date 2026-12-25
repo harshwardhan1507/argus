@@ -6,6 +6,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, atomic::AtomicBool};
 
 use freefall_client_core::lines::{self, Line};
 use freefall_client_core::plan::Mapping;
@@ -13,7 +14,9 @@ use freefall_client_core::protocol::{BrainEvent, Mode};
 
 pub const BRAIN_URL: &str = "ws://127.0.0.1:8765/v1/session";
 pub const BRAIN_PORT: u16 = 8765;
-/// The model when none is saved: the scripted demo, no key and no network.
+/// The default brain when none is saved: local Antigravity (`agy`) CLI, no API key needed.
+pub const DEFAULT_MODEL: &str = "agy:default";
+/// Scripted demo model (no key and no network).
 pub const DEMO_MODEL: &str = "fake:demo";
 /// Confirmation countdown, seconds: as the macOS app (Settings > Safety, 1-10, default 3).
 pub const COUNTDOWN_S: f64 = 3.0;
@@ -39,34 +42,154 @@ pub enum ToUi {
     },
     /// Ask before the session shares anything.
     Consent { text: String, reply: Sender<bool> },
-    /// The authorized voice session can start recording.
-    TalkReady { id: u64, ready: bool },
-    /// The typed request was sent, or the field should be left intact.
-    TaskSent { text: String, sent: bool },
-    /// The task ended: hide the companion.
-    Idle,
+    Voice { id: u64, event: serde_json::Value },
+    Microphones(serde_json::Value),
+    Request { id: u64, update: RequestUpdate },
     /// Guide mode ink to draw (global physical pixels), or `Ink::Clear`.
     Ink(Ink),
+}
+
+#[derive(Debug)]
+pub enum RequestUpdate {
+    Stage(&'static str),
+    Event(Box<ToUi>),
+    Done(String),
+    Failed(String),
 }
 
 /// Window -> worker thread.
 #[derive(Debug)]
 pub enum ToWorker {
-    Task(String),
+    /// Pre-warm the bundled/source brain in the background right on startup.
+    Warmup,
+    Task {
+        id: u64,
+        text: String,
+        pointer: Option<[f64; 2]>,
+        cancel: Arc<AtomicBool>,
+    },
     Stop,
     Mode(Mode),
-    TalkStart(u64),
-    /// PCM16, 24 kHz, mono, while the talk keys are held.
-    Audio(u64, Vec<u8>),
-    /// The talk keys were let go, with the pointer then.
-    AudioEnd(u64, Option<[f64; 2]>),
-    AudioCancel(u64),
     /// Saved settings changed: a new session (and brain) on the next ask.
     Reconfigure(Settings),
     /// The window that was in front when the person asked (not Freefall's):
     /// the app Background mode works in when no Private app is set.
     Target(Option<isize>),
     Quit,
+}
+
+/// Visual presets matching the Phase 2 design spec (Balanced is default).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VisualPreset {
+    Minimal,
+    Balanced,
+    Immersive,
+}
+
+impl VisualPreset {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            VisualPreset::Minimal => "minimal",
+            VisualPreset::Balanced => "balanced",
+            VisualPreset::Immersive => "immersive",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_lowercase().as_str() {
+            "minimal" => VisualPreset::Minimal,
+            "immersive" => VisualPreset::Immersive,
+            _ => VisualPreset::Balanced,
+        }
+    }
+}
+
+/// Customizable appearance & motion preferences persisted in `app.txt`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VisualConfig {
+    pub preset: VisualPreset,
+    /// "dark", "light", or "system".
+    pub theme: String,
+    /// Hex accent color (e.g. "#4f8ef7").
+    pub accent: String,
+    /// 0.6 ..= 1.4
+    pub cursor_scale: f32,
+    /// 0.6 ..= 1.8
+    pub cursor_speed: f32,
+    /// 0.0 ..= 1.0
+    pub anim_intensity: f32,
+    pub motion_trail: bool,
+    pub target_highlight: bool,
+    /// 0.55 ..= 1.0
+    pub opacity: f32,
+    pub sound_effects: bool,
+    pub reduced_motion: bool,
+}
+
+impl Default for VisualConfig {
+    fn default() -> Self {
+        Self::for_preset(VisualPreset::Balanced)
+    }
+}
+
+impl VisualConfig {
+    pub fn for_preset(preset: VisualPreset) -> Self {
+        match preset {
+            VisualPreset::Minimal => VisualConfig {
+                preset,
+                theme: "dark".into(),
+                accent: "#4f8ef7".into(),
+                cursor_scale: 0.85,
+                cursor_speed: 1.35,
+                anim_intensity: 0.35,
+                motion_trail: false,
+                target_highlight: false,
+                opacity: 0.96,
+                sound_effects: false,
+                reduced_motion: false,
+            },
+            VisualPreset::Balanced => VisualConfig {
+                preset,
+                theme: "dark".into(),
+                accent: "#4f8ef7".into(),
+                cursor_scale: 1.0,
+                cursor_speed: 1.0,
+                anim_intensity: 0.75,
+                motion_trail: true,
+                target_highlight: true,
+                opacity: 0.94,
+                sound_effects: false,
+                reduced_motion: false,
+            },
+            VisualPreset::Immersive => VisualConfig {
+                preset,
+                theme: "dark".into(),
+                accent: "#4f8ef7".into(),
+                cursor_scale: 1.15,
+                cursor_speed: 0.9,
+                anim_intensity: 1.0,
+                motion_trail: true,
+                target_highlight: true,
+                opacity: 0.92,
+                sound_effects: true,
+                reduced_motion: false,
+            },
+        }
+    }
+
+    pub fn accent_rgb(&self) -> (u8, u8, u8) {
+        let hex = self.accent.trim().trim_start_matches('#');
+        if hex.len() == 6
+            && let (Ok(r), Ok(g), Ok(b)) = (
+                u8::from_str_radix(&hex[0..2], 16),
+                u8::from_str_radix(&hex[2..4], 16),
+                u8::from_str_radix(&hex[4..6], 16),
+            )
+        {
+            return (r, g, b);
+        }
+        (0x4F, 0x8E, 0xF7)
+    }
 }
 
 /// What the app remembers between runs (never a key: keys are in Credential
@@ -76,21 +199,53 @@ pub struct Settings {
     pub model: String,
     pub mode: Mode,
     pub drive_allowed: bool,
+    /// Allow microphone / push-to-talk voice input right from the main UI.
+    pub voice_enabled: bool,
+    /// Allow screen & app control actions right from the main UI.
+    pub control_enabled: bool,
     /// Speak replies with the Windows voice, on this computer (off by default, as on macOS).
     pub speak: bool,
     /// Private mode: share and read only this app (an executable name, as
     /// `--private`); empty shares the full screen.
     pub private: String,
+    /// Configurable speech-to-text backend (`windows-speech:auto` fallback or `parakeet:v3`).
+    pub stt: String,
+    pub input_device: String,
+    pub output_device: String,
+    pub listen_mode: String,
+    pub tts_engine: String,
+    pub tts_voice: String,
+    pub tts_speed: u16,
+    pub tts_volume: u16,
+    pub vad_sensitivity: u32,
+    pub reduce_rumble: bool,
+    pub endpoint_ms: u32,
+    /// Visual customization and animation preset.
+    pub visual: VisualConfig,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Settings {
-            model: DEMO_MODEL.into(),
+            model: DEFAULT_MODEL.into(),
             mode: Mode::Background,
             drive_allowed: false,
+            voice_enabled: true,
+            control_enabled: true,
             speak: false,
             private: String::new(),
+            stt: "windows-speech:auto".into(),
+            input_device: String::new(),
+            output_device: String::new(),
+            listen_mode: "push".into(),
+            tts_engine: "auto".into(),
+            tts_voice: "bm_george".into(),
+            tts_speed: 100,
+            tts_volume: 100,
+            vad_sensitivity: 65,
+            reduce_rumble: false,
+            endpoint_ms: 550,
+            visual: VisualConfig::default(),
         }
     }
 }
@@ -104,8 +259,48 @@ impl Settings {
                 "model" if !v.is_empty() => s.model = v.into(),
                 "mode" => s.mode = Mode::parse(v).unwrap_or(s.mode),
                 "drive_allowed" => s.drive_allowed = v == "true",
+                "voice_enabled" => s.voice_enabled = v == "true",
+                "control_enabled" => s.control_enabled = v == "true",
                 "private" => s.private = v.into(),
                 "speak" => s.speak = v == "true",
+                "stt" if !v.is_empty() => s.stt = v.into(),
+                "input_device" => s.input_device = v.into(),
+                "output_device" => s.output_device = v.into(),
+                "listen_mode" if matches!(v, "push" | "wake" | "continuous") => s.listen_mode = v.into(),
+                "tts_engine" if matches!(v, "auto" | "windows") => s.tts_engine = v.into(),
+                "tts_voice" if matches!(v, "bm_george" | "bm_lewis") => s.tts_voice = v.into(),
+                "tts_speed" => s.tts_speed = v.parse::<u16>().unwrap_or(100).clamp(70, 150),
+                "tts_volume" => s.tts_volume = v.parse::<u16>().unwrap_or(100).min(100),
+                "reduce_rumble" => s.reduce_rumble = v == "true",
+                "vad_sensitivity" => s.vad_sensitivity = v.parse::<u32>().unwrap_or(65).min(100),
+                "endpoint_ms" => s.endpoint_ms = v.parse::<u32>().unwrap_or(550).clamp(250, 3000),
+                "preset" => s.visual.preset = VisualPreset::parse(v),
+                "theme" if matches!(v, "dark" | "light" | "system") => s.visual.theme = v.into(),
+                "accent" if v.starts_with('#') && v.len() == 7 => s.visual.accent = v.into(),
+                "cursor_scale" => {
+                    if let Ok(n) = v.parse::<f32>() {
+                        s.visual.cursor_scale = n.clamp(0.6, 1.4);
+                    }
+                }
+                "cursor_speed" => {
+                    if let Ok(n) = v.parse::<f32>() {
+                        s.visual.cursor_speed = n.clamp(0.6, 1.8);
+                    }
+                }
+                "anim_intensity" => {
+                    if let Ok(n) = v.parse::<f32>() {
+                        s.visual.anim_intensity = n.clamp(0.0, 1.0);
+                    }
+                }
+                "motion_trail" => s.visual.motion_trail = v == "true",
+                "target_highlight" => s.visual.target_highlight = v == "true",
+                "opacity" => {
+                    if let Ok(n) = v.parse::<f32>() {
+                        s.visual.opacity = n.clamp(0.55, 1.0);
+                    }
+                }
+                "sound_effects" => s.visual.sound_effects = v == "true",
+                "reduced_motion" => s.visual.reduced_motion = v == "true",
                 _ => {}
             }
         }
@@ -117,12 +312,36 @@ impl Settings {
 
     pub fn format(&self) -> String {
         format!(
-            "model={}\nmode={}\ndrive_allowed={}\nspeak={}\nprivate={}\n",
+            "model={}\nmode={}\ndrive_allowed={}\nvoice_enabled={}\ncontrol_enabled={}\nspeak={}\nprivate={}\nstt={}\ninput_device={}\noutput_device={}\nlisten_mode={}\ntts_engine={}\ntts_voice={}\ntts_speed={}\ntts_volume={}\nvad_sensitivity={}\nreduce_rumble={}\nendpoint_ms={}\npreset={}\ntheme={}\naccent={}\ncursor_scale={:.2}\ncursor_speed={:.2}\nanim_intensity={:.2}\nmotion_trail={}\ntarget_highlight={}\nopacity={:.2}\nsound_effects={}\nreduced_motion={}\n",
             self.model,
             self.mode.as_str(),
             self.drive_allowed,
+            self.voice_enabled,
+            self.control_enabled,
             self.speak,
             self.private,
+            self.stt,
+            self.input_device,
+            self.output_device,
+            self.listen_mode,
+            self.tts_engine,
+            self.tts_voice,
+            self.tts_speed,
+            self.tts_volume,
+            self.vad_sensitivity,
+            self.reduce_rumble,
+            self.endpoint_ms,
+            self.visual.preset.as_str(),
+            self.visual.theme,
+            self.visual.accent,
+            self.visual.cursor_scale,
+            self.visual.cursor_speed,
+            self.visual.anim_intensity,
+            self.visual.motion_trail,
+            self.visual.target_highlight,
+            self.visual.opacity,
+            self.visual.sound_effects,
+            self.visual.reduced_motion,
         )
     }
 }
@@ -232,8 +451,8 @@ pub fn ink(line: &str, m: &Mapping) -> Option<Ink> {
 /// Explain the data the app shares and name the jobs reported by the brain.
 pub fn disclosure(recipients: &str) -> String {
     format!(
-        "Freefall shares your screen, what you type, and the text of the app you use with the brain. \
-         It shares microphone audio when you use push to talk.\n\n{recipients}\n\n\
+        "Freefall transcribes microphone audio on this computer. When a request needs the brain, \
+         it shares your transcript or typed request and the selected screen and app context.\n\n{recipients}\n\n\
          Press Esc twice to stop the current request."
     )
 }
@@ -283,8 +502,9 @@ pub fn countdown_text(summary: &str, left: f64) -> String {
 
 /// The brain to start when nothing answers on the brain port: the installed
 /// one next to this app (`bin\..\brain\python`, as `freefall-brain.cmd`), else
-/// the Python in `FREEFALL_PYTHON` (a source checkout). Isolated (-I) for the
-/// installed copy, so nothing on the machine can load code into it.
+/// the Python in `FREEFALL_PYTHON`, else a `.venv\Scripts\python.exe` found in
+/// an ancestor folder of the executable (a source checkout). Isolated (-I) so
+/// nothing unexpected loads code into the brain.
 pub fn brain_launch(
     exe: &Path,
     model: &str,
@@ -299,8 +519,23 @@ pub fn brain_launch(
     if exists(&installed) {
         return Some((installed, serve(vec!["-I".into(), "-B".into()])));
     }
-    let python = PathBuf::from(env("FREEFALL_PYTHON").filter(|p| !p.trim().is_empty())?);
-    exists(&python).then(|| (python, serve(vec!["-I".into(), "-B".into()])))
+    if let Some(p) = env("FREEFALL_PYTHON").filter(|p| !p.trim().is_empty()) {
+        let python = PathBuf::from(p);
+        if exists(&python) {
+            return Some((python, serve(vec!["-I".into(), "-B".into()])));
+        }
+    }
+    // Source checkout auto-detection: e.g. <repo>\clients\target\release\freefall-app.exe
+    // finds <repo>\.venv\Scripts\python.exe without needing env vars.
+    let mut dir = exe.parent();
+    while let Some(d) = dir {
+        let venv_py = d.join(".venv").join("Scripts").join("python.exe");
+        if exists(&venv_py) {
+            return Some((venv_py, serve(vec!["-I".into(), "-B".into()])));
+        }
+        dir = d.parent();
+    }
+    None
 }
 
 /// The environment variable a model's key goes in, as the brain reads it
@@ -327,10 +562,10 @@ pub fn modes(drive_allowed: bool) -> Vec<Mode> {
 
 pub fn mode_name(m: Mode) -> &'static str {
     match m {
-        Mode::DryRun => "Dry-run: plans, clicks nothing",
-        Mode::Background => "Background: works in the app, pointer stays",
-        Mode::Guide => "Guide: explains and points, never acts",
-        Mode::Drive => "Drive: real mouse and keyboard",
+        Mode::DryRun => "Dry-run (plans only)",
+        Mode::Background => "Background (no cursor)",
+        Mode::Guide => "Guide (point & explain)",
+        Mode::Drive => "Drive (mouse & keys)",
     }
 }
 
@@ -417,6 +652,7 @@ mod tests {
         );
         assert_eq!(key_env("anthropic:claude-haiku-5-5"), Some("ANTHROPIC_API_KEY"));
         assert_eq!(key_env("fake:demo"), None);
+        assert_eq!(key_env("agy:default"), None, "agy CLI needs no key");
         assert_eq!(key_env("ollama:llama4"), None, "local models need no key");
     }
 
@@ -426,8 +662,22 @@ mod tests {
             model: "openrouter:google/gemini-3.1-flash-lite".into(),
             mode: Mode::Guide,
             drive_allowed: true,
+            voice_enabled: true,
+            control_enabled: false,
             speak: true,
             private: "notepad".into(),
+            stt: "windows-speech:auto".into(),
+            input_device: String::new(),
+            output_device: String::new(),
+            listen_mode: "push".into(),
+            tts_engine: "auto".into(),
+            tts_voice: "bm_george".into(),
+            tts_speed: 100,
+            tts_volume: 100,
+            vad_sensitivity: 65,
+            reduce_rumble: true,
+            endpoint_ms: 1100,
+            visual: VisualConfig::for_preset(VisualPreset::Immersive),
         };
         assert_eq!(Settings::parse(&s.format()), s);
         assert_eq!(Settings::parse(""), Settings::default());

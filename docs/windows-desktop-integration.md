@@ -8,7 +8,7 @@ backends. It is a development build, not an official released installer.
 The desktop app has an ask window, mode selector, model/key setup, private
 app selection, task history, action confirmation cards, a tray icon,
 companion and Guide drawings. Windows SAPI speaks replies locally when
-Speak replies is enabled. Ctrl+Space push-to-talk records only while held.
+Speak replies is enabled. Ctrl+Space starts voice capture. Pause to end an utterance, tap the shortcut again, or hold it and release to submit.
 
 Integration changes:
 
@@ -41,7 +41,7 @@ produces the native executable and fixture for local validation.
 
 In the Python 3.12 or 3.13 environment used for a source build, install the
 optional runtime and download Parakeet before starting the app. The app
-detects installed models when it starts the brain. The Windows recognizer is
+detects installed models when it starts speech recognition. The Windows recognizer is
 available by default with the MSI and requires an installed English recognizer.
 
 ```powershell
@@ -53,4 +53,12 @@ Remaining compatibility limits must stay visible: this does not implement
 the Windows ChatGPT-plan ownership check, the Mac update system or all of
 the Mac's Live/realtime UI. Real microphone, UIA targeting, DPI, task stop,
 speech and installation checks must be completed on the destination PC
-before this development build is treated as ready for everyday use.
+Before this development build is treated as ready for everyday use.
+
+## Low-Latency Grounded Architecture (Overhaul)
+
+- **Centralized FSM (`clients/windows/src/fsm.rs`):** 13-state machine (`Idle` through `Completed`/`Failed`/`Cancelled`) with monotonically increasing `req_id` to drop stale events, per-state timeout watchdog (`TIMER_WATCHDOG`), and structured JSONL telemetry (`%LOCALAPPDATA%\Freefall\telemetry.jsonl`, also served at `GET /api/telemetry`).
+- **Hybrid Intent Router (`clients/windows/src/jarvis.rs`):** Matches deterministic commands (`open chrome`, `open notepad`, `search ...`, `minimize`/`maximize`/`close window`) in `< 1 ms` with zero hardcoded coordinates; complex or compound tasks route to `agy:default`.
+- **UI Grounding & Closed-Loop Verification (`clients/windows/src/win/ground.rs`):** Uses DPI-aware Win32 DWM bounds (`DWMWA_EXTENDED_FRAME_BOUNDS`) and Windows UI Automation (`Shell_TrayWnd` taskbar lookup) to verify newly opened visible windows (including Chrome profile-picker detection).
+- **Cubic Bézier Cursor Motion (`clients/windows/src/motion.rs`):** Distance-scaled duration (180–620 ms), cubic ease-in-out, multidirectional arc trajectories, velocity continuity on mid-flight retargeting, frame-rate-independent delta-time sampling, and collision-avoiding upper title-bar anchor placement.
+- **Voice capture and dictation:** A shared-mode microphone stream feeds voice activity detection, diagnostics, the waveform, and the local speech worker. Voice capture and simple local commands can run while the brain starts. [Live tests and timeout audit](windows-voice-diagnostics.md).

@@ -132,7 +132,7 @@ try {
   $Consent = Wait-ForValue "the first-request recipient disclosure" {
     foreach ($Candidate in $Root.FindAll([Windows.Automation.TreeScope]::Children, $ByProcess)) {
       $Copy = $Candidate.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)
-      if ($Copy | Where-Object { $_.Current.Name -like "*shares microphone audio*" }) { return $Candidate }
+      if ($Copy | Where-Object { $_.Current.Name -like "*transcribes microphone audio on this computer*" }) { return $Candidate }
     }
   }
   [FreefallSmokeControls]::Click([IntPtr]$Consent.Current.NativeWindowHandle, 1)

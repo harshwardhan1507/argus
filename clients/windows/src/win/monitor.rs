@@ -8,7 +8,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use freefall_client_core::safety::UserEvent;
+use freefall_client_core::safety::{EVENT_TAG, KillSwitch, UserEvent, UserEventKind};
 use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -33,6 +33,15 @@ fn now() -> f64 {
 /// typed characters to stop a long line at once (`keys::TypingWatch`); the
 /// events still go to the session, which decides Esc twice or a takeover.
 static USER_INPUT: AtomicU64 = AtomicU64::new(0);
+static ESCAPE_STOPS: AtomicU64 = AtomicU64::new(0);
+thread_local! {
+    static ESCAPE: std::cell::RefCell<(bool, KillSwitch)> =
+        std::cell::RefCell::new((false, KillSwitch::new()));
+}
+
+pub fn escape_stops() -> u64 {
+    ESCAPE_STOPS.load(Ordering::Acquire)
+}
 
 /// The user-input count; `u64::MAX` once the hooks are lost (Esc twice can
 /// no longer be seen, so typing stops).
@@ -61,7 +70,22 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
     if code == HC_ACTION as i32 {
         // SAFETY: for HC_ACTION, lparam points to a KBDLLHOOKSTRUCT.
         let k = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-        forward(hooks::keyboard(wparam.0 as u32, k.vkCode, k.dwExtraInfo, now()));
+        let event = hooks::keyboard(wparam.0 as u32, k.vkCode, k.dwExtraInfo, now());
+        if k.vkCode == 0x1b && let Some(event) = event && event.tag != EVENT_TAG {
+            ESCAPE.with(|state| {
+                let mut state = state.borrow_mut();
+                if matches!(event.kind, UserEventKind::KeyUp) {
+                    state.0 = false;
+                } else if !state.0 {
+                    state.0 = true;
+                    if state.1.on_escape(event.t) {
+                        ESCAPE_STOPS.fetch_add(1, Ordering::Release);
+                        state.1.reset();
+                    }
+                }
+            });
+        }
+        forward(event);
     }
     // SAFETY: always pass the event on; the monitor never swallows input.
     unsafe { CallNextHookEx(None, code, wparam, lparam) }

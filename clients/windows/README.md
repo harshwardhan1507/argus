@@ -60,9 +60,9 @@ menu-bar popover:
   Esc twice or a takeover while it waits turns a Now into a no.
 - **Companion.** A dot and the command's text show where each pointer
   command acts, before it runs; hidden when the task ends.
-- **Push to talk.** Hold Ctrl+Space (Ctrl+Shift+Space when another program
-  has Ctrl+Space) to talk; the default microphone is recorded as PCM16 at
-  24 kHz while the keys are held, then the brain transcribes it.
+- **Push to talk.** Tap Ctrl+Space (Ctrl+Shift+Space when another program
+  has Ctrl+Space) to start. Pause to end the utterance, tap again to submit,
+  or hold the shortcut and release it. The desktop transcribes it on the computer.
 - **Model and key.** The model (`vendor:model`, `fake:demo` by default) is
   saved in `%APPDATA%\Freefall\app.txt`; the key goes to Windows Credential
   Manager as `Freefall:<ENV NAME>` and is handed only to the brain this app
@@ -74,10 +74,9 @@ menu-bar popover:
   connection uses a fresh nonce and mutual HMAC owner proofs before any
   screen, audio or commands; the owner token stays in the child environment
   and private helper pipes, never arguments or WebSocket messages.
-- **Disclosure.** Before the first request, the app lists who receives
-  screen, text and audio data and asks you to accept those recipients. For
-  a first voice request, accept the prompt and hold the talk shortcut again
-  if you released it to respond.
+- **Disclosure.** Before sharing a request with a hosted service, the app
+  shows who receives the screen and text and asks you to accept those recipients.
+  Spoken requests are transcribed locally before any transcript is shared.
 
 - **Which app.** "Private mode" names one app (as `--private`): only its
   windows are captured and read. Without one, Background works in the app
@@ -89,8 +88,9 @@ menu-bar popover:
 - **Offline dictation.** The desktop prefers a downloaded Freefall speech
   model when the brain has the `local-stt` extra. The MSI uses the installed
   Windows English System.Speech recognizer when no Freefall model is available.
-  Both transcribe without an API key. Recognition completes after you release
-  the shortcut. [Set up a local model for a source build](../../docs/windows-desktop-integration.md#local-speech-model).
+  Both transcribe without an API key. Use **Voice Diagnostics** to select a
+  microphone, check engine readiness, tune endpointing, or test a spoken
+  command. [Live tests and timeout audit](../../docs/windows-voice-diagnostics.md).
 - **Guide ink.** `circle`, `arrow`, `highlight` and `clear` are drawn on a
   click-through layer over all monitors, until `clear`, the next ask or Stop.
 - **Install.** The MSI puts `freefall-app.exe` next to `freefall-windows.exe`
@@ -323,3 +323,6 @@ on every pull request, with Python 3.13 as the host.
 ```
 pwsh clients/windows/packaging/build-msi.ps1 -HostPython python
 ```
+
+For the optional Windows offline speech pack, local model setup and measured
+voice diagnostics, see [Windows voice diagnostics](../../docs/windows-voice-diagnostics.md).

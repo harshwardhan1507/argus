@@ -226,6 +226,7 @@ impl WsTransport {
         let addr = loopback_addr(url)?;
         let stream = TcpStream::connect_timeout(&addr, timeout).map_err(|e| format!("cannot reach the brain: {e}"))?;
         stream.set_nodelay(true).ok();
+        stream.set_write_timeout(Some(timeout)).map_err(|e| format!("brain IPC write timeout setup failed: {e}"))?;
         let mut pipe = Pipe::new(stream).map_err(|e| e.to_string())?;
         pipe.block_until = Some(deadline_after(timeout));
         let (mut ws, _resp) = tungstenite::client::client(url, pipe).map_err(|e| format!("handshake failed: {e}"))?;
@@ -243,10 +244,10 @@ impl WsTransport {
 
 impl Transport for WsTransport {
     fn send_text(&mut self, text: String) -> Result<(), String> {
-        self.ws.send(Message::text(text)).map_err(|e| e.to_string())
+        self.ws.send(Message::text(text)).map_err(|e| format!("brain IPC text write failed: {e}"))
     }
     fn send_binary(&mut self, bytes: Vec<u8>) -> Result<(), String> {
-        self.ws.send(Message::binary(bytes)).map_err(|e| e.to_string())
+        self.ws.send(Message::binary(bytes)).map_err(|e| format!("brain IPC media write failed: {e}"))
     }
     fn recv(&mut self, timeout: Duration) -> Result<Option<Incoming>, String> {
         // At least 1 ms, as when recv waited with SO_RCVTIMEO: bytes the brain

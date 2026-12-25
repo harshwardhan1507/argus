@@ -1,10 +1,11 @@
 import asyncio
+import struct
 
 import pytest
 
 from freefall.audio import local_speech
 from freefall.audio.stt import make_stt, voice_stays_local
-from freefall.audio.windows_speech import WindowsSpeech
+from freefall.audio.windows_speech import WindowsSpeech, prepare_dictation_audio
 from freefall.config import Config, load_config
 from freefall.safety.egress import stt_is_local
 
@@ -41,6 +42,15 @@ def test_invalid_or_long_pcm_is_rejected_before_a_process_starts():
         with pytest.raises(ValueError):
             asyncio.run(stt.transcribe(pcm, rate))
     assert asyncio.run(stt.transcribe(b"", 16000)) == ""
+
+
+def test_dictation_gain_lifts_quiet_audio_without_changing_sample_count_or_clipping():
+    quiet = struct.pack("<hhhh", 0, 400, -1200, 1000)
+    boosted = prepare_dictation_audio(quiet)
+    assert struct.unpack("<hhhh", boosted) == (0, 4800, -14400, 12000)
+    assert prepare_dictation_audio(b"\x00\x00" * 240) == b"\x00\x00" * 240
+    loud = struct.pack("<hh", 25000, -32768)
+    assert prepare_dictation_audio(loud) == loud
 
 
 def test_audio_uses_stdin_not_arguments_and_failure_does_not_echo_it(monkeypatch):

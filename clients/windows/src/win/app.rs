@@ -1,7 +1,11 @@
-//! The Win32 shell of `freefall-app` (decisions in `crate::app`): the window
-//! with the ask field, the notification-area icon, the confirmation pill, the
-//! companion, push to talk (WASAPI) and keys in Credential Manager. One worker
-//! thread owns the brain session; the window thread only draws and asks.
+//! The Windows shell of `freefall-app`:
+//! - Hidden message/tray host window (`FreefallMain`)
+//! - Sleek per-pixel alpha floating Arrow HUD (`FreefallArrow`) that pops up
+//!   right next to your cursor when you press Ctrl+Space / Ctrl+Shift+Space
+//! - Raycast-inspired Settings & Activity UI (`crate::settings_ui`) opened in
+//!   an Edge app window (sharp at any DPI, no old-fashioned Win32 dialog box)
+//! - Worker thread owning the brain session, WASAPI push-to-talk, local SAPI
+//!   spoken replies, Guide ink overlay, and action confirmation pill.
 
 use std::cell::RefCell;
 use std::net::{SocketAddr, TcpStream};
@@ -12,35 +16,33 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use freefall_client_core::owner;
-use freefall_client_core::protocol::Mode;
+use freefall_client_core::privacy::{self, CaptureScope, TargetBinding};
+use freefall_client_core::protocol::{BrainEvent, Mode};
 use freefall_client_core::safety::ConfirmPolicy;
 use freefall_client_core::session::{Client, ClientConfig};
 use freefall_client_core::transport::WsTransport;
 use freefall_client_core::{consent, disclosure};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{COLORREF, CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DwmSetWindowAttribute,
+};
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, COLOR_BTNFACE, CreateBitmap, CreateDIBSection, CreatePen,
-    CreateSolidBrush, DEFAULT_GUI_FONT, DIB_RGB_COLORS, DeleteObject, Ellipse, EndPaint, FillRect, GetStockObject,
-    HBRUSH, InvalidateRect, LineTo, MoveToEx, NULL_BRUSH, PAINTSTRUCT, PS_SOLID, Rectangle, SelectObject, SetBkMode,
-    SetTextColor, TRANSPARENT, TextOutW,
+    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BeginPaint, CLEARTYPE_QUALITY,
+    CreateBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen, CreateSolidBrush, DEFAULT_CHARSET,
+    DEFAULT_GUI_FONT, DIB_RGB_COLORS, DeleteDC, DeleteObject, Ellipse, EndPaint, FW_SEMIBOLD, FillRect, GetDC,
+    GetStockObject, HBRUSH, InvalidateRect, LineTo, MoveToEx, NULL_BRUSH, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, Rectangle,
+    ReleaseDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT, TextOutW, CLIP_DEFAULT_PRECIS, DEFAULT_PITCH,
+    FF_DONTCARE,
 };
-use windows::Win32::Media::Audio::{
-    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator,
-    MMDeviceEnumerator, WAVE_FORMAT_PCM, WAVEFORMATEX, eCapture, eConsole,
-};
-use windows::Win32::Media::Speech::{ISpVoice, SPF_ASYNC, SPF_IS_NOT_XML, SPF_PURGEBEFORESPEAK, SpVoice};
 use windows::Win32::Security::Credentials::{
     CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredFree, CredReadW, CredWriteW,
 };
-use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::{EM_REPLACESEL, EM_SETSEL};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, VK_CONTROL, VK_SPACE,
 };
@@ -50,68 +52,144 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, w};
 
-use crate::app::{self, Settings, TargetChoice, ToUi, ToWorker};
-use crate::win;
-use freefall_client_core::privacy::{self, CaptureScope, TargetBinding};
+use crate::app::{self, RequestUpdate, Settings, ToUi, ToWorker};
+use crate::cursor_mask::{CURSOR_ALPHA, CURSOR_H, CURSOR_OUTLINE, CURSOR_TIP_X, CURSOR_TIP_Y, CURSOR_W};
+use crate::fsm::{AgentState, StateMachine};
+use crate::jarvis::{self, ActionKind};
+use crate::motion::{BezierTrajectory, MotionMetrics, Point2, window_ack_point};
+use crate::settings_ui::{self, SettingsServer, UiAction, UiSnapshot};
+use crate::win::{self, voice};
+use serde_json::{Value, json};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+/// Live microphone RMS energy pushed directly from WASAPI `record()` (zero LLM latency).
+static MIC_LEVEL_BITS: AtomicU32 = AtomicU32::new(0);
+
+fn set_mic_level(rms: f32) {
+    MIC_LEVEL_BITS.store(rms.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+}
+
+fn mic_level() -> f32 {
+    f32::from_bits(MIC_LEVEL_BITS.load(Ordering::Relaxed))
+}
 
 const WM_WAKE: u32 = WM_APP + 1;
 const WM_TRAY: u32 = WM_APP + 2;
-const ID_ASK: i32 = 101;
-const ID_SEND: i32 = 1; // IDOK: Enter in the ask field sends (IsDialogMessage)
-const ID_STOP: i32 = 102;
-const ID_MODE: i32 = 103;
+const WM_UI_ACTION: u32 = WM_APP + 3;
+const WM_FAST_EVENT: u32 = WM_APP + 4;
+
 const ID_STATUS: i32 = 104;
-const ID_HISTORY: i32 = 105;
-const ID_MODEL: i32 = 106;
-const ID_KEY: i32 = 107;
-const ID_DRIVE: i32 = 108;
-const ID_SAVE: i32 = 109;
-const ID_PRIVATE: i32 = 110;
-const ID_SPEAK: i32 = 111;
 const ID_NOW: i32 = 201;
 const ID_CANCEL: i32 = 202;
-const ID_QUIT: usize = 301;
-const ID_OPEN: usize = 302;
+const ID_TRAY_TALK: usize = 301;
+const ID_TRAY_SETTINGS: usize = 302;
+const ID_TRAY_QUIT: usize = 303;
+
 const TIMER_TALK: usize = 1;
 const TIMER_COUNTDOWN: usize = 2;
+const TIMER_ARROW_HIDE: usize = 3;
+const TIMER_ARROW_ANIM: usize = 4;
+const TIMER_WATCHDOG: usize = 5;
+const TIMER_WAVE: usize = 6;
+const TIMER_HIGHLIGHT_HIDE: usize = 7;
 const HOTKEY_TALK: i32 = 1;
-const KEY: COLORREF = COLORREF(0x00FF00FF); // magenta: transparent in the companion
+const KEY: COLORREF = COLORREF(0x00FF00FF); // magenta: transparent in overlay/ink
 
-/// The window thread's state (Win32 window procedures are free functions).
+/// Background fast-action events tagged with `req_id` so stale updates are dropped.
+enum FastEvent {
+    State {
+        req_id: u64,
+        state: AgentState,
+        label: String,
+        tone: ArrowTone,
+    },
+    MoveToWindow {
+        req_id: u64,
+        bounds: [i32; 4],
+        label: String,
+        tone: ArrowTone,
+        final_state: AgentState,
+        hide_after_ms: u32,
+        log: String,
+    },
+    Finish {
+        req_id: u64,
+        state: AgentState,
+        label: String,
+        tone: ArrowTone,
+        hide_after_ms: u32,
+        log: String,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArrowTone {
+    Idle,
+    Listening,
+    Thinking,
+    Error,
+}
+
+struct Talk {
+    started_at: Instant,
+    saw_release_before_hold: bool,
+    finish: Sender<voice::Pointer>,
+}
+
+/// Window thread state.
 struct Ui {
     main: HWND,
+    arrow: HWND,
+    highlight: HWND,
     overlay: HWND,
-    /// Guide ink, a click-through window over the whole virtual screen.
     ink: HWND,
     inks: Vec<app::Ink>,
     confirm: HWND,
     worker: Sender<ToWorker>,
     from_worker: Receiver<ToUi>,
+    actions: Receiver<UiAction>,
+    fast_rx: Receiver<FastEvent>,
+    fast_tx: Sender<FastEvent>,
+    server: Arc<SettingsServer>,
     settings: Settings,
+    talk_keys: String,
     talking: Option<Talk>,
-    talk_id: u64,
-    task_pending: bool,
-    /// The last window in front that was not Freefall's.
+    request_cancel: Arc<AtomicBool>,
+    escape_stops: u64,
+    voice_event: Value,
+    streaming: super::streaming::StreamWorker,
+    voice_test: VoiceTest,
+    auto_paused: bool,
+    listen_after: Instant,
+    speech_pending: usize,
+    voice_pointer: voice::Pointer,
+    active_req: u64,
     front: Option<isize>,
-    /// Text to speak, or None to stop speaking.
-    voice: Sender<Option<String>>,
+    voice: mpsc::SyncSender<super::speaker::Speech>,
+    speech_cancel: Arc<AtomicBool>,
+    playback: Arc<std::sync::Mutex<()>>,
     post: Arc<dyn Fn(ToUi) + Send + Sync>,
     pending: Option<(Sender<bool>, Instant, String)>,
     point: Option<([f64; 2], String)>,
-}
-
-struct Talk {
-    id: u64,
-    finish: Option<Sender<Option<[f64; 2]>>>,
+    arrow_text: String,
+    arrow_tone: ArrowTone,
+    arrow_pos: Point2,
+    arrow_vel: Point2,
+    arrow_traj: Option<BezierTrajectory>,
+    motion_metrics: VecDeque<MotionMetrics>,
+    wave_phase: f32,
+    curve_variant: u64,
+    fsm: StateMachine,
+    last_written_rec: u64,
+    status: String,
+    history: Vec<String>,
 }
 
 thread_local! {
     static UI: RefCell<Option<Ui>> = const { RefCell::new(None) };
 }
 
-/// The window state, unless a handler up the stack has it: setting a
-/// control's text or a message box re-enters the window procedure, and those
-/// nested notifications are skipped (worker messages wait in the channel).
 fn with_ui<R>(f: impl FnOnce(&mut Ui) -> R) -> Option<R> {
     UI.with(|u| u.try_borrow_mut().ok().and_then(|mut ui| ui.as_mut().map(f)))
 }
@@ -138,17 +216,102 @@ fn save_settings(s: &Settings) {
     }
 }
 
+fn append_telemetry(ui: &mut Ui) {
+    let Some(last) = ui.fsm.records().back() else { return };
+    if last.req_id <= ui.last_written_rec {
+        return;
+    }
+    ui.last_written_rec = last.req_id;
+    if let Ok(record) = serde_json::from_str(&last.to_json()) {
+        append_log(&record);
+    }
+}
+
+fn append_log(record: &Value) {
+    if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
+        let path = PathBuf::from(dir).join("Freefall").join("telemetry.jsonl");
+        let _ = path.parent().map(std::fs::create_dir_all);
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(f, "{record}");
+        }
+    }
+}
+
+fn telemetry_with_motion(ui: &Ui) -> String {
+    let base = ui.fsm.telemetry_json();
+    let mut motion = String::from("[");
+    for (i, m) in ui.motion_metrics.iter().rev().take(15).enumerate() {
+        if i > 0 {
+            motion.push(',');
+        }
+        motion.push_str(&m.to_json());
+    }
+    motion.push(']');
+    if let Some(stripped) = base.strip_suffix('}') {
+        format!(r#"{stripped},"motion":{motion}}}"#)
+    } else {
+        base
+    }
+}
+
+fn sync_server(ui: &mut Ui) {
+    append_telemetry(ui);
+    let status = ui.status.clone();
+    let state = ui.fsm.state().as_str().to_string();
+    let talk_keys = ui.talk_keys.clone();
+    let talking = ui.talking.is_some();
+    let level = mic_level();
+    let settings = ui.settings.clone();
+    let history = ui.history.clone();
+    let telemetry_json = telemetry_with_motion(ui);
+    let mut voice = ui.voice_event.clone();
+    if let Some((remaining, timeout)) = ui.fsm.deadline(Instant::now()) {
+        voice["timeout"] = json!(timeout);
+        voice["remaining_ms"] = json!(remaining.as_millis() as u64);
+    }
+    ui.server.update(|s| {
+        s.status = status;
+        s.state = state;
+        s.talk_keys = talk_keys;
+        s.talking = talking;
+        s.mic_level = level;
+        s.settings = settings;
+        s.history = history;
+        s.telemetry_json = telemetry_json;
+        s.voice = voice;
+    });
+}
+
+fn push_log(ui: &mut Ui, line: String) {
+    if line.is_empty() {
+        return;
+    }
+    ui.history.push(line);
+    if ui.history.len() > 200 {
+        let drain = ui.history.len() - 200;
+        ui.history.drain(..drain);
+    }
+    sync_server(ui);
+}
+
+fn set_status(ui: &mut Ui, text: &str, tone: ArrowTone, show_ms: Option<u32>) {
+    ui.status = text.to_string();
+    ui.arrow_text = text.to_string();
+    ui.arrow_tone = tone;
+    show_arrow(ui, show_ms);
+    sync_server(ui);
+}
+
 // ------------------------------------------------------------ Credential Manager
 
 fn credential_target(env: &str) -> HSTRING {
     HSTRING::from(format!("{}{env}", app::CREDENTIAL_PREFIX))
 }
 
-/// A saved key, read only to hand it to the brain this app starts.
 pub fn read_key(env: &str) -> Option<String> {
     let target = credential_target(env);
     let mut cred: *mut CREDENTIALW = std::ptr::null_mut();
-    // SAFETY: valid target string; the credential is freed with CredFree.
     unsafe {
         CredReadW(&target, CRED_TYPE_GENERIC, None, &mut cred).ok()?;
         let c = &*cred;
@@ -170,7 +333,6 @@ fn write_key(env: &str, key: &str) -> Result<(), String> {
         Persist: CRED_PERSIST_LOCAL_MACHINE,
         ..Default::default()
     };
-    // SAFETY: every pointer in `cred` outlives the call.
     unsafe { CredWriteW(&cred, 0) }.map_err(|e| format!("Credential Manager: {e}"))
 }
 
@@ -181,9 +343,6 @@ fn brain_up() -> bool {
     TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok()
 }
 
-/// A brain this app started, in a job that ends its whole process tree when
-/// dropped or when the app exits for any reason (a venv's python.exe is a
-/// launcher that starts the real interpreter as a child).
 struct Brain {
     child: Child,
     job: HANDLE,
@@ -198,7 +357,6 @@ impl Brain {
 
 impl Drop for Brain {
     fn drop(&mut self) {
-        // SAFETY: our own job handle, closed once: KILL_ON_JOB_CLOSE ends the tree.
         unsafe {
             let _ = CloseHandle(self.job);
         }
@@ -207,8 +365,7 @@ impl Drop for Brain {
     }
 }
 
-fn kill_on_close_job() -> Result<HANDLE, String> {
-    // SAFETY: a new unnamed job; the limit struct is sized for the call.
+pub(super) fn kill_on_close_job() -> Result<HANDLE, String> {
     unsafe {
         let job = CreateJobObjectW(None, None).map_err(|e| format!("brain job: {e}"))?;
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
@@ -226,25 +383,22 @@ fn kill_on_close_job() -> Result<HANDLE, String> {
     }
 }
 
-/// Start an owned brain with the saved model. An existing listener is not
-/// trusted merely because it answers on loopback.
 fn ensure_brain(settings: &Settings, ui: &dyn Fn(ToUi)) -> Result<Option<Brain>, String> {
     if brain_up() {
-        return Err("Port 8765 is already in use. Close the other Freefall brain or application and retry; no screen or audio was sent.".into());
+        return Err("Port 8765 is already in use. Close the other Freefall brain and retry.".into());
     }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let (python, args) = app::brain_launch(&exe, &settings.model, &|k| std::env::var(k).ok(), &|p| p.exists())
-        .ok_or("No brain found. Install Freefall with the MSI, or set FREEFALL_PYTHON to a Python with the brain.")?;
-    ui(ToUi::Status("Starting the brain".into()));
+        .ok_or("No brain found. Install Freefall or set FREEFALL_PYTHON to a Python with the brain.")?;
+    ui(ToUi::Status("Starting brain…".into()));
     use std::os::windows::process::CommandExt;
     let token = owner::random_hex()?;
     let mut cmd = Command::new(&python);
     cmd.args(args);
-    // A Start menu launch has no console. Python still writes and flushes
-    // startup messages, so give the hidden brain valid standard handles.
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     cmd.env(owner::TOKEN_ENV, &token);
-    cmd.env("FREEFALL_STT", "windows-speech:auto");
+    // The app owns microphone capture and sends only the recognized text to this brain.
+    cmd.env("FREEFALL_STT", "off");
     if let Some(env) = app::key_env(&settings.model)
         && let Some(key) = read_key(env)
     {
@@ -255,7 +409,6 @@ fn ensure_brain(settings: &Settings, ui: &dyn Fn(ToUi)) -> Result<Option<Brain>,
     let child = match cmd.creation_flags(CREATE_NO_WINDOW).spawn() {
         Ok(c) => c,
         Err(e) => {
-            // SAFETY: our own job, unused.
             unsafe {
                 let _ = CloseHandle(job);
             }
@@ -264,8 +417,6 @@ fn ensure_brain(settings: &Settings, ui: &dyn Fn(ToUi)) -> Result<Option<Brain>,
     };
     let mut brain = Brain { child, job, token };
     use std::os::windows::io::AsRawHandle;
-    // SAFETY: the child's process handle, alive while `brain.child` is. The
-    // launcher's own children start after this and join the job too.
     unsafe { AssignProcessToJobObject(job, HANDLE(brain.child.as_raw_handle())) }
         .map_err(|e| format!("brain job: {e}"))?;
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -274,7 +425,7 @@ fn ensure_brain(settings: &Settings, ui: &dyn Fn(ToUi)) -> Result<Option<Brain>,
             return Ok(Some(brain));
         }
         if let Ok(Some(status)) = brain.child.try_wait() {
-            return Err(format!("The brain stopped at start ({status}). Run freefall doctor."));
+            return Err(format!("The brain stopped at start ({status})."));
         }
         std::thread::sleep(Duration::from_millis(200));
     }
@@ -283,28 +434,16 @@ fn ensure_brain(settings: &Settings, ui: &dyn Fn(ToUi)) -> Result<Option<Brain>,
 
 // ------------------------------------------------------------------ the worker
 
-/// The app a session works in (see `app::choose_target`), bound by pid and
-/// start time like `--private`.
-fn resolve_target(s: &Settings, front: Option<isize>) -> Result<Option<(TargetBinding, String)>, String> {
-    match app::choose_target(s, front) {
-        TargetChoice::None => Ok(None),
-        TargetChoice::Named(name) => Ok(Some((win::find_target(&name)?, name))),
-        TargetChoice::Front(h) => {
-            let (pid, _) = win::probe::owner_of(win::probe::hwnd(h));
-            let start_time = win::probe::start_time(pid).ok_or("The app you were using has closed.")?;
-            let name = win::probe::image_path(pid)
-                .map(|p| app::app_name(&p))
-                .unwrap_or_default();
-            Ok(Some((TargetBinding { pid, start_time }, name)))
-        }
-        TargetChoice::Missing => Err("Background works in the app you are using: click that app, then ask \
-             again with Ctrl+Space, or set an app for Private mode."
-            .into()),
+/// Only lock to a single Private target app when explicitly set; leaving it
+/// empty lets commands like "open chrome" act across the entire desktop.
+fn resolve_target(s: &Settings, _front: Option<isize>) -> Result<Option<(TargetBinding, String)>, String> {
+    let private = s.private.trim();
+    if private.is_empty() {
+        return Ok(None);
     }
+    Ok(Some((win::find_target(private)?, private.to_string())))
 }
 
-/// Owns the session: connects on the first ask, runs tasks, sends frames
-/// while a task runs, and forwards what the window shows.
 fn worker(rx: Receiver<ToWorker>, ui: impl Fn(ToUi) + Clone + 'static, mut settings: Settings) {
     if let Err(e) = win::init() {
         return ui(ToUi::Line(e));
@@ -319,27 +458,36 @@ fn worker(rx: Receiver<ToWorker>, ui: impl Fn(ToUi) + Clone + 'static, mut setti
     };
     let mut brain: Option<Brain> = None;
     let mut client: Option<Client<WsTransport>> = None;
-    let mut active = false;
-    // Only the recording authorized for this session may send audio.
-    let mut talk = None;
-    let mut has_audio = false;
-    // The window in front when the person last asked, and the app the session works in.
+    let mut active: Option<(u64, Arc<AtomicBool>)> = None;
+    let scope = std::rc::Rc::new(RefCell::new((0, Arc::new(AtomicBool::new(false)))));
+    let mut bound = None;
+    let mut task_id: Option<Value> = None;
     let mut front: Option<isize> = None;
-    let mut bound: Option<TargetBinding> = None;
     let mut last_frame = Instant::now();
+
+    let update = |id, update| ui(ToUi::Request { id, update });
+
     let connect = |settings: &Settings,
                    brain: &mut Option<Brain>,
-                   target: Option<&(TargetBinding, String)>|
+                   target: Option<&(TargetBinding, String)>,
+                   id: u64,
+                   cancel: &Arc<AtomicBool>|
      -> Result<Client<WsTransport>, String> {
         if brain.as_mut().is_none_or(Brain::exited) {
-            *brain = ensure_brain(settings, &ui)?;
+            update(id, RequestUpdate::Stage("brain_starting"));
+            *brain = ensure_brain(settings, &|_| {})?;
         }
         let mut cfg = ClientConfig::new(crate::CLIENT_NAME);
         cfg.mode = settings.mode;
         cfg.drive_consent = settings.drive_allowed && settings.mode == Mode::Drive;
         cfg.confirm = ConfirmPolicy::Ask;
         cfg.owner_token = brain.as_ref().map(|brain| brain.token.clone());
-        let t = WsTransport::connect(app::BRAIN_URL, Duration::from_secs(5))?;
+        if cancel.load(Ordering::Acquire) {
+            return Err("Request cancelled".into());
+        }
+        update(id, RequestUpdate::Stage("connecting"));
+        let t = WsTransport::connect(app::BRAIN_URL, Duration::from_secs(5))
+            .map_err(|e| format!("Brain IPC connection failed: {e}"))?;
         let backends = win::backends(target.map(|(b, _)| *b), settings.mode == Mode::Background)?;
         if let Some((binding, name)) = target {
             let displays = backends.capture.displays();
@@ -357,42 +505,44 @@ fn worker(rx: Receiver<ToWorker>, ui: impl Fn(ToUi) + Clone + 'static, mut setti
         let m = monitor.clone();
         c.set_user_monitor(Box::new(move || m.drain()));
         let ask = ui.clone();
+        let current = scope.clone();
         c.set_confirm_asker(Box::new(move |r| {
+            let (id, cancelled) = current.borrow().clone();
             let (tx, answer) = mpsc::channel();
             let seconds = app::confirm_wait(r.countdown_s, app::COUNTDOWN_S);
-            ask(ToUi::Confirm {
+            ask(ToUi::Request { id, update: RequestUpdate::Event(Box::new(ToUi::Confirm {
                 summary: r.summary.clone(),
                 seconds,
                 reply: tx,
-            });
-            answer
-                .recv_timeout(Duration::from_secs_f64(seconds + 2.0))
-                .unwrap_or(false)
+            })) });
+            wait_for_reply(&answer, &cancelled, Duration::from_secs_f64(seconds + 2.0))
         }));
         let show = ui.clone();
+        let current = scope.clone();
         c.set_command_observer(Box::new(move |cmd, at, mapping| {
-            match mapping.and_then(|m| app::ink(&cmd.line, &m)) {
-                Some(ink) => show(ToUi::Ink(ink)),
-                None => show(ToUi::Point(at, cmd.line.clone())),
-            }
+            let event = match mapping.and_then(|m| app::ink(&cmd.line, &m)) {
+                Some(ink) => ToUi::Ink(ink),
+                None => ToUi::Point(at, cmd.line.clone()),
+            };
+            show(ToUi::Request { id: current.borrow().0, update: RequestUpdate::Event(Box::new(event)) });
         }));
-        // The handshake supplies the actual recipients before the worker can
-        // capture a frame, send a request, or tell the UI to open the microphone.
-        let created = c.start(Duration::from_secs(5))?;
+        let created = c.start(Duration::from_secs(5))
+            .map_err(|e| format!("Brain IPC handshake failed: {e}"))?;
         let recipients = disclosure::recipients(&created, &disclosure::env_base_url);
         let text = app::disclosure(&disclosure::line(&created, &disclosure::env_base_url));
         let ask = ui.clone();
+        let cancelled = cancel.clone();
         let mut gate = consent::Gate::new(
             consent::default_path(),
             false,
             Box::new(move |_| {
                 let (reply, answer) = mpsc::channel();
-                ask(ToUi::Consent {
+                ask(ToUi::Request { id, update: RequestUpdate::Event(Box::new(ToUi::Consent {
                     text: text.clone(),
                     reply,
-                });
+                })) });
                 Some(
-                    if answer.recv_timeout(Duration::from_secs(300)).unwrap_or(false) {
+                    if wait_for_reply(&answer, &cancelled, Duration::from_secs(300)) {
                         "yes"
                     } else {
                         "no"
@@ -402,707 +552,1571 @@ fn worker(rx: Receiver<ToWorker>, ui: impl Fn(ToUi) + Clone + 'static, mut setti
             }),
         );
         gate.check(&recipients, &mut |_| {})?;
-        // Ignore input from startup and the consent dialog. Poll separately so
-        // a hook failure still stops the session before the first request.
         monitor.discard_pending();
         c.poll_user()?;
         if c.stopped() {
             return Err("Stopped: Esc pressed twice or input hooks were lost".into());
         }
-        ui(ToUi::Status(match target {
-            Some((_, name)) => format!("Connected to {}. Current target: {name}", created.brain),
-            None => format!("Connected to {}. Capture scope: full screen", created.brain),
-        }));
         Ok(c)
     };
+
     loop {
-        if client.is_none()
-            && let Some(id) = talk.take()
-        {
-            ui(ToUi::TalkReady { id, ready: false });
+        if active.as_ref().is_some_and(|(_, cancel)| cancel.load(Ordering::Acquire)) {
+            if let Some(mut c) = client.take() {
+                c.release_input();
+            }
+            active = None;
         }
-        let msg = match client {
-            Some(_) => rx.try_recv().ok(),
-            None => match rx.recv_timeout(Duration::from_secs(1)) {
-                Ok(m) => Some(m),
+        let msg = if active.is_some() {
+            match rx.try_recv() {
+                Ok(msg) => Some(msg),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => break,
+            }
+        } else {
+            match rx.recv_timeout(Duration::from_secs(1)) {
+                Ok(msg) => Some(msg),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     monitor.discard_pending();
                     continue;
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            },
+            }
         };
-        // (Re)connect when there is no session or it works in another app.
-        let start =
-            |client: &mut Option<Client<WsTransport>>, brain: &mut Option<Brain>, bound: &mut Option<TargetBinding>| {
-                let target = match resolve_target(&settings, front) {
-                    Ok(t) => t,
-                    Err(e) => {
-                        *client = None;
-                        return ui(ToUi::Line(e));
-                    }
-                };
-                if client.is_some() && *bound != target.as_ref().map(|(b, _)| *b) {
-                    *client = None;
-                }
-                if client.is_none() {
-                    match connect(&settings, brain, target.as_ref()) {
-                        Ok(c) => {
-                            *client = Some(c);
-                            *bound = target.map(|(b, _)| b);
-                        }
-                        Err(e) => ui(ToUi::Line(e)),
-                    }
-                }
-            };
         match msg {
             Some(ToWorker::Quit) => break,
+            Some(ToWorker::Warmup) => {
+                if brain.as_mut().is_none_or(Brain::exited)
+                    && let Ok(started) = ensure_brain(&settings, &|_| {})
+                {
+                    brain = started;
+                }
+            }
             Some(ToWorker::Target(h)) => front = h,
-            Some(ToWorker::Task(text)) => {
-                if talk.take().is_some() {
-                    client = None;
-                    active = false;
+            Some(ToWorker::Task { id, text, pointer, cancel }) => {
+                if active.take().is_some() && let Some(mut c) = client.take() {
+                    c.release_input();
                 }
-                start(&mut client, &mut brain, &mut bound);
-                let mut sent = false;
-                if let Some(c) = client.as_mut() {
-                    match c.capture_once().and_then(|_| c.send_text(&text)) {
-                        Ok(()) => {
-                            (active, last_frame) = (true, Instant::now());
-                            sent = true;
-                        }
-                        Err(e) => {
-                            ui(ToUi::Line(e));
-                            client = None;
-                        }
+                task_id = None;
+                if cancel.load(Ordering::Acquire) {
+                    continue;
+                }
+                let result = (|| {
+                    let target = resolve_target(&settings, front)?;
+                    let binding = target.as_ref().map(|(binding, _)| *binding);
+                    *scope.borrow_mut() = (id, cancel.clone());
+                    let mut c = match client.take() {
+                        Some(c) if bound == binding => c,
+                        _ => connect(&settings, &mut brain, target.as_ref(), id, &cancel)?,
+                    };
+                    bound = binding;
+                    if cancel.load(Ordering::Acquire) {
+                        return Ok(None);
                     }
-                }
-                ui(ToUi::TaskSent { text, sent });
-            }
-            Some(ToWorker::TalkStart(id)) => {
-                // Drop an unfinished recording before accepting any audio for the next one.
-                if talk.is_some() {
-                    client = None;
-                    active = false;
-                }
-                start(&mut client, &mut brain, &mut bound);
-                talk = client.as_ref().map(|_| id);
-                has_audio = false;
-                ui(ToUi::TalkReady {
-                    id,
-                    ready: talk.is_some(),
-                });
-            }
-            Some(ToWorker::Audio(id, pcm)) if talk == Some(id) => {
-                if let Some(c) = client.as_mut() {
-                    match c.send_audio(&pcm) {
-                        Ok(()) => has_audio = true,
-                        Err(e) => {
-                            ui(ToUi::Line(e));
-                            client = None;
-                        }
+                    monitor.discard_pending();
+                    c.capture_once().map_err(|e| format!("Initial desktop capture failed: {e}"))?;
+                    c.send_text_at(&text, pointer).map_err(|e| format!("Brain IPC submission failed: {e}"))?;
+                    Ok::<_, String>(Some(c))
+                })();
+                match result {
+                    Ok(Some(c)) => {
+                        client = Some(c);
+                        active = Some((id, cancel));
+                        last_frame = Instant::now();
+                        update(id, RequestUpdate::Stage("request_submitted"));
                     }
+                    Ok(None) => {}
+                    Err(e) => update(id, RequestUpdate::Failed(e)),
                 }
             }
-            Some(ToWorker::AudioEnd(id, pointer)) if talk == Some(id) => {
-                talk = None;
-                if has_audio && let Some(c) = client.as_mut() {
-                    match c.capture_once().and_then(|_| c.end_audio(pointer)) {
-                        Ok(()) => (active, last_frame) = (true, Instant::now()),
-                        Err(e) => {
-                            ui(ToUi::Line(e));
-                            client = None;
-                        }
-                    }
-                }
-                has_audio = false;
-            }
-            Some(ToWorker::AudioCancel(id)) if talk == Some(id) => {
-                client = None;
-            }
-            Some(ToWorker::Audio(..) | ToWorker::AudioEnd(..) | ToWorker::AudioCancel(..)) => {}
             Some(ToWorker::Stop) => {
-                // A new session: what was queued never runs, held keys are let go.
                 if let Some(mut c) = client.take() {
                     c.release_input();
                 }
-                active = false;
-                ui(ToUi::Idle);
-                ui(ToUi::Status("Stopped".into()));
+                active = None;
             }
-            Some(ToWorker::Mode(m)) => {
-                settings.mode = m;
+            Some(ToWorker::Mode(mode)) => {
+                settings.mode = mode;
                 client = None;
+                active = None;
             }
-            Some(ToWorker::Reconfigure(s)) => {
-                let restart = s.model != settings.model;
-                settings = s;
-                client = None;
-                if restart {
-                    brain = None; // its job ends the old brain
+            Some(ToWorker::Reconfigure(next)) => {
+                if next.model != settings.model {
+                    brain = None;
                 }
+                settings = next;
+                client = None;
+                active = None;
             }
             None => {}
         }
-        let Some(c) = client.as_mut() else {
-            monitor.discard_pending();
-            active = false;
-            continue;
-        };
-        let step = c.poll_user().and_then(|_| c.pump(Duration::from_millis(50)));
-        if c.stopped() {
-            ui(ToUi::Line("Stopped: Esc pressed twice".into()));
-            ui(ToUi::Idle);
-            client = None;
-            active = false;
+
+        let (Some(c), Some((id, cancel))) = (client.as_mut(), active.as_ref()) else { continue };
+        if cancel.load(Ordering::Acquire) {
             continue;
         }
-        match step {
+        let id = *id;
+        let result = c.poll_user().and_then(|_| c.pump(Duration::from_millis(50)));
+        let end = match result {
+            _ if c.stopped() => Some(RequestUpdate::Failed("Stopped: Esc pressed twice or input guard tripped".into())),
+            Ok(Some(BrainEvent::Error(e))) => Some(RequestUpdate::Failed(e.message)),
+            Ok(Some(BrainEvent::TaskUpdated(t))) if task_id.as_ref() == Some(&t.task_id) && t.state == "done" => {
+                Some(RequestUpdate::Done(t.title))
+            }
+            Ok(Some(BrainEvent::TaskUpdated(t))) if task_id.as_ref() == Some(&t.task_id) && t.state == "stopped" => {
+                Some(RequestUpdate::Failed("Desktop request stopped".into()))
+            }
+            Ok(Some(BrainEvent::TaskUpdated(t))) if matches!(t.state.as_str(), "running" | "active") => {
+                task_id = Some(t.task_id);
+                None
+            }
             Ok(Some(event)) => {
-                if app::task_ended(&event) {
-                    active = false; // frames only while a task runs
-                    ui(ToUi::Idle);
+                if matches!(event, BrainEvent::Commands(_) | BrainEvent::Say(_)) {
+                    update(id, RequestUpdate::Stage("brain_response"));
                 }
-                if let Some(u) = app::describe(&event) {
-                    ui(u);
+                if let Some(event) = app::describe(&event) {
+                    update(id, RequestUpdate::Event(Box::new(event)));
                 }
+                None
             }
-            Ok(None) => {}
-            Err(e) => {
-                ui(ToUi::Line(e));
-                ui(ToUi::Idle);
+            Ok(None) => None,
+            Err(e) => Some(RequestUpdate::Failed(format!("Brain IPC failed: {e}"))),
+        };
+        if let Some(end) = end {
+            c.release_input();
+            if !matches!(end, RequestUpdate::Done(_)) {
                 client = None;
-                active = false;
-                continue;
             }
-        }
-        if active && last_frame.elapsed() >= Duration::from_secs(1) {
-            if let Some(c) = client.as_mut()
-                && let Err(e) = c.capture_once()
-            {
-                ui(ToUi::Line(e));
-            }
+            active = None;
+            update(id, end);
+        } else if last_frame.elapsed() >= Duration::from_secs(1) {
             last_frame = Instant::now();
-        }
-    }
-    drop(brain);
-}
-
-// ------------------------------------------------------------ spoken replies
-
-/// Speak replies with the Windows voice (SAPI): on this computer, no network.
-/// Each reply is queued after the last; `None` stops at once.
-fn speaker(rx: Receiver<Option<String>>) {
-    // SAFETY: a COM object used on this thread only.
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let Ok(voice) = CoCreateInstance::<_, ISpVoice>(&SpVoice, None, CLSCTX_ALL) else {
-            return;
-        };
-        for msg in rx {
-            let _ = match msg {
-                Some(text) => voice.Speak(&HSTRING::from(text), (SPF_ASYNC.0 | SPF_IS_NOT_XML.0) as u32, None),
-                None => voice.Speak(PCWSTR::null(), (SPF_ASYNC.0 | SPF_PURGEBEFORESPEAK.0) as u32, None),
-            };
-        }
-    }
-}
-
-// --------------------------------------------------------------- push to talk
-
-/// Record the default microphone as PCM16 24 kHz mono (Windows converts)
-/// until release, handing each chunk to the worker before the end message.
-fn record(id: u64, finish: Receiver<Option<[f64; 2]>>, sink: &Sender<ToWorker>) -> Result<(), String> {
-    let e = |what: &'static str| move |err: windows::core::Error| format!("microphone: {what}: {err}");
-    // SAFETY: COM calls on this thread's apartment; buffers are read only
-    // between GetBuffer and ReleaseBuffer.
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let devices: IMMDeviceEnumerator =
-            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(e("devices"))?;
-        let device = devices
-            .GetDefaultAudioEndpoint(eCapture, eConsole)
-            .map_err(e("no microphone"))?;
-        let client: IAudioClient = device.Activate(CLSCTX_ALL, None).map_err(e("activate"))?;
-        let format = WAVEFORMATEX {
-            wFormatTag: WAVE_FORMAT_PCM as u16,
-            nChannels: 1,
-            nSamplesPerSec: 24_000,
-            nAvgBytesPerSec: 48_000,
-            nBlockAlign: 2,
-            wBitsPerSample: 16,
-            cbSize: 0,
-        };
-        client
-            .Initialize(
-                AUDCLNT_SHAREMODE_SHARED,
-                AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-                1_000_000, // 100 ms, in 100 ns units
-                0,
-                &format,
-                None,
-            )
-            .map_err(e("format"))?;
-        let capture: IAudioCaptureClient = client.GetService().map_err(e("capture"))?;
-        client.Start().map_err(e("start"))?;
-        let released = loop {
-            let released = match finish.recv_timeout(Duration::from_millis(20)) {
-                Ok(pointer) => Some(pointer),
-                Err(mpsc::RecvTimeoutError::Disconnected) => break None,
-                Err(mpsc::RecvTimeoutError::Timeout) => None,
-            };
-            while capture.GetNextPacketSize().map_err(e("read"))? > 0 {
-                let (mut data, mut frames, mut flags) = (std::ptr::null_mut(), 0u32, 0u32);
-                capture
-                    .GetBuffer(&mut data, &mut frames, &mut flags, None, None)
-                    .map_err(e("read"))?;
-                let bytes = frames as usize * 2;
-                let chunk = if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null() {
-                    vec![0u8; bytes]
-                } else {
-                    std::slice::from_raw_parts(data, bytes).to_vec()
-                };
-                capture.ReleaseBuffer(frames).map_err(e("read"))?;
-                if !chunk.is_empty() && sink.send(ToWorker::Audio(id, chunk)).is_err() {
-                    return Ok(());
-                }
+            if let Err(e) = c.capture_once() {
+                c.release_input();
+                client = None;
+                active = None;
+                update(id, RequestUpdate::Failed(format!("Desktop capture failed: {e}")));
             }
-            if released.is_some() {
-                break released;
-            }
-        };
-        let _ = client.Stop();
-        if let Some(pointer) = released {
-            let _ = sink.send(ToWorker::AudioEnd(id, pointer));
         }
     }
-    Ok(())
 }
 
-/// Remember the app in front, unless it is one of Freefall's own windows.
+fn wait_for_reply(answer: &Receiver<bool>, cancel: &AtomicBool, limit: Duration) -> bool {
+    let start = Instant::now();
+    while !cancel.load(Ordering::Acquire) && start.elapsed() < limit {
+        match answer.recv_timeout(Duration::from_millis(100)) {
+            Ok(value) => return value,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+    false
+}
+
+fn enqueue_speech(ui: &mut Ui, text: String, test: bool) {
+    let id = ui.active_req;
+    let post = ui.post.clone();
+    let cancel = ui.speech_cancel.clone();
+    let report = Arc::new(move |mut event: Value| {
+        if !cancel.load(Ordering::Acquire) {
+            if test && event["event"] == "playback_finished" {
+                event = json!({"event":"completed","result":"Playback finished. Confirm you heard the test phrase."});
+            }
+            post(ToUi::Voice { id, event });
+        }
+    });
+    let speech = super::speaker::Speech {
+        settings: ui.settings.clone(),
+        text,
+        cancel: ui.speech_cancel.clone(),
+        playback: ui.playback.clone(),
+        report,
+    };
+    if ui.voice.try_send(speech).is_ok() {
+        ui.speech_pending += 1;
+    } else if test {
+        fail_request(ui, "Speaker worker is busy or unavailable".into());
+    } else {
+        push_log(ui, "Speaker worker is busy or unavailable.".into());
+    }
+}
+
 fn note_front(ui: &mut Ui) {
-    // SAFETY: plain window queries.
     let h = unsafe { GetForegroundWindow() };
-    let own = [ui.main, ui.confirm, ui.overlay];
+    let own = [ui.main, ui.arrow, ui.confirm, ui.overlay];
     if !h.0.is_null() && !own.contains(&h) && unsafe { GetAncestor(h, GA_ROOTOWNER) } != ui.main {
         ui.front = Some(h.0 as isize);
     }
 }
 
-fn talk_start(ui: &mut Ui) {
-    if ui.talking.is_some() {
-        return;
-    }
-    note_front(ui);
-    let _ = ui.voice.send(None); // the talk keys stop a spoken reply, as on macOS
-    let _ = ui.worker.send(ToWorker::Target(ui.front));
-    ui.talk_id += 1;
-    let id = ui.talk_id;
-    ui.talking = Some(Talk { id, finish: None });
-    let _ = ui.worker.send(ToWorker::TalkStart(id));
-    set_text(ui.main, ID_STATUS, "Preparing push to talk");
-}
-
 fn talk_keys_held() -> bool {
-    // SAFETY: plain key state reads.
     unsafe { GetAsyncKeyState(VK_SPACE.0 as i32) < 0 && GetAsyncKeyState(VK_CONTROL.0 as i32) < 0 }
 }
 
-fn talk_ready(ui: &mut Ui, id: u64, ready: bool) {
-    let Some(talk) = &mut ui.talking else { return };
-    if talk.id != id {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VoiceTest {
+    Command,
+    Wake,
+    HandsFree,
+    Microphone,
+    Activity,
+    Recognition,
+    Pipeline,
+    Provider,
+    Ai,
+}
+
+fn begin_request(ui: &mut Ui, source: &str, command: &str, state: AgentState, label: &str) -> u64 {
+    abort_request(ui);
+    ui.request_cancel = Arc::new(AtomicBool::new(false));
+    ui.speech_cancel = Arc::new(AtomicBool::new(false));
+    ui.escape_stops = win::monitor::escape_stops();
+    ui.active_req = ui.fsm.begin(source, command, state, Some(label));
+    set_status(ui, label, ArrowTone::Thinking, None);
+    ui.active_req
+}
+
+fn abort_request(ui: &mut Ui) {
+    ui.request_cancel.store(true, Ordering::Release);
+    cancel_talk(ui);
+    answer_confirm(ui, false);
+    ui.speech_cancel.store(true, Ordering::Release);
+    ui.speech_pending = 0;
+    ui.arrow_traj = None;
+}
+
+fn fail_request(ui: &mut Ui, error: String) {
+    abort_request(ui);
+    ui.fsm.transition(ui.active_req, AgentState::Failed, Some(&error));
+    diagnostic_event(ui, json!({"event":"error", "message":error}));
+    push_log(ui, format!("Error: {error}"));
+    set_status(ui, &error, ArrowTone::Error, Some(3600));
+}
+
+fn complete_request(ui: &mut Ui, label: &str) {
+    ui.fsm.transition(ui.active_req, AgentState::Completed, Some(label));
+    diagnostic_event(ui, json!({"event":"completed", "result":label}));
+    set_status(ui, label, ArrowTone::Idle, Some(1600));
+}
+
+fn toggle_talk(ui: &mut Ui) {
+    ui.auto_paused = false;
+    if ui.voice_test == VoiceTest::Wake && ui.talking.is_some() {
+        start_voice(ui, VoiceTest::Command, false);
+    } else if ui.talking.is_some() {
+        finish_talk(ui);
+    } else {
+        start_voice(ui, VoiceTest::Command, false);
+    }
+}
+
+fn start_voice(ui: &mut Ui, test: VoiceTest, manual: bool) {
+    let uses_microphone = !matches!(test, VoiceTest::Ai | VoiceTest::Provider);
+    let background = matches!(test, VoiceTest::Wake | VoiceTest::HandsFree);
+    let waiting_for_command = test == VoiceTest::HandsFree && ui.settings.listen_mode == "wake";
+    if uses_microphone && !ui.settings.voice_enabled {
+        ui.voice_event["last_error"] = json!("Voice permission is off");
+        set_status(ui, "Voice permission is off", ArrowTone::Error, Some(2600));
         return;
     }
-    if !ready || !talk_keys_held() {
-        cancel_talk(ui);
-        set_text(ui.main, ID_STATUS, "Hold the talk keys to start a voice request");
-        if ready {
-            let _ = ui.worker.send(ToWorker::AudioEnd(id, None));
-        }
-        return;
+    if !background {
+        note_front(ui);
     }
+    let (state, label) = if uses_microphone {
+        (AgentState::Initializing, "Starting microphone…")
+    } else {
+        (AgentState::Transcribing, if test == VoiceTest::Ai { "Testing AI provider…" } else { "Checking speech engine…" })
+    };
+    let id = begin_request(ui, if test == VoiceTest::Command || background { "voice" } else { "voice_test" }, "", state, label);
+    ui.voice_event = json!({"request_id": id, "requested_provider": ui.settings.stt});
+    ui.voice_test = test;
+    if test == VoiceTest::Provider {
+        ui.fsm.set_deadline(Duration::from_secs(60), "Speech engine readiness check timed out");
+    } else if test == VoiceTest::Ai {
+        ui.fsm.set_deadline(Duration::from_secs(75), "AI provider diagnostic timed out");
+    }
+    ui.voice_pointer = None;
     let (finish, release) = mpsc::channel();
-    let sink = ui.worker.clone();
-    let report = ui.post.clone();
+    let settings = ui.settings.clone();
+    let post = ui.post.clone();
+    let cancel = ui.request_cancel.clone();
+    if uses_microphone {
+        ui.talking = Some(Talk {
+            started_at: Instant::now(),
+            saw_release_before_hold: !talk_keys_held(),
+            finish,
+        });
+        unsafe { SetTimer(Some(ui.main), TIMER_TALK, 40, None); }
+    }
+    let streaming = ui.streaming.clone();
+    let playback = ui.playback.clone();
     std::thread::spawn(move || {
-        if let Err(e) = record(id, release, &sink) {
-            let _ = sink.send(ToWorker::AudioCancel(id));
-            report(ToUi::Line(format!("{e}. Check Settings > Privacy > Microphone.")));
+        let report = {
+            let cancel = cancel.clone();
+            Arc::new(move |event| {
+                if !cancel.load(Ordering::Acquire) {
+                    post(ToUi::Voice { id, event });
+                }
+            })
+        };
+        let run = || -> Result<(), String> {
+            if test == VoiceTest::Ai {
+                return voice::speech_worker(&settings, "ai", Vec::new(), &cancel, &*report);
+            }
+            let native = if test == VoiceTest::Wake {
+                Some(super::sherpa::WAKE)
+            } else {
+                super::sherpa::provider(&settings.stt)
+                    .filter(|_| !matches!(test, VoiceTest::Microphone | VoiceTest::Activity))
+            };
+            if background && native.is_none() {
+                return Err("Hands-free listening requires a streaming speech engine".into());
+            }
+            let mut stream = if let Some(provider) = native {
+                report(json!({"event":"recognition_started","provider":provider}));
+                match streaming.begin(provider, cancel.clone(), report.clone()) {
+                    Ok(stream) => Some(stream),
+                    Err(message) => {
+                        if background { return Err(message); }
+                        report(json!({"event":"recognition_failed","provider":native,"message":message}));
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let mut fallback = settings.clone();
+            if native.is_some() {
+                fallback.stt = "windows-speech:auto".into();
+            }
+            if test == VoiceTest::Provider {
+                if let Some(stream) = stream {
+                    match stream.finish(&cancel) {
+                        Ok(_) => {
+                            report(json!({"event":"completed","result":"Speech engine is ready"}));
+                            return Ok(());
+                        }
+                        Err(message) => report(json!({"event":"recognition_failed","provider":native,"message":message})),
+                    }
+                }
+                return voice::speech_worker(&fallback, "probe", Vec::new(), &cancel, &*report);
+            }
+            let started = Instant::now();
+            let audio_guard = loop {
+                if cancel.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                if let Ok(guard) = playback.try_lock() {
+                    break guard;
+                }
+                if started.elapsed() > Duration::from_secs(3) {
+                    return Err("Speaker has not stopped. Microphone capture was skipped.".into());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            let capture = voice::record(
+                &settings, !manual && test != VoiceTest::Microphone, background, waiting_for_command,
+                test == VoiceTest::Wake, release, &cancel, &*report, stream.as_mut()
+            );
+            drop(audio_guard);
+            let Some((pcm, pointer, heard)) = capture? else {
+                return Ok(());
+            };
+            report(json!({"event":"capture_finished","pointer":pointer}));
+            match test {
+                VoiceTest::Microphone if pcm.iter().any(|&byte| byte != 0) => {
+                    report(json!({"event":"completed","result":"Microphone delivered nonzero PCM"}));
+                    return Ok(());
+                }
+                VoiceTest::Microphone => return Err("Microphone delivered no nonzero samples".into()),
+                VoiceTest::Activity => {
+                    report(json!({"event":"vad_test_finished"}));
+                    return Ok(());
+                }
+                _ => {}
+            }
+            if let Some(stream) = stream {
+                // A streaming hypothesis is never allowed to dispatch an action.
+                if heard || test == VoiceTest::Wake {
+                    let started = Instant::now();
+                    match stream.finish(&cancel) {
+                        Ok(text) if test == VoiceTest::Wake => {
+                            report(json!({"event":if text.is_empty() { "listen_idle" } else { "wake_accepted" }}));
+                            return Ok(());
+                        }
+                        Ok(text) if !text.is_empty() => {
+                            let normalized = text.trim_end_matches(['.', '!', '?']).to_ascii_lowercase();
+                            let stop = matches!(normalized.as_str(), "stop" | "cancel" | "stop stop" | "please stop" | "stop please");
+                            report(json!({"event":"transcript","text":text,"stop":stop,"final_stt_ms":started.elapsed().as_millis() as u64}));
+                            return Ok(());
+                        }
+                        result => {
+                            if background {
+                                if let Err(message) = result { return Err(message); }
+                                report(json!({"event":"listen_idle"}));
+                                return Ok(());
+                            }
+                            let message = result.err().unwrap_or_else(|| "Streaming recognizer returned no words".into());
+                            report(json!({"event":"recognition_failed","provider":native,"message":message}));
+                        }
+                    }
+                }
+            }
+            if cancel.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            if background {
+                report(json!({"event":"listen_idle"}));
+                return Ok(());
+            }
+            voice::speech_worker(&fallback, "transcribe", pcm, &cancel, &*report)
+        };
+        if let Err(message) = run() {
+            report(json!({"event":"error", "message":message}));
         }
     });
-    talk.finish = Some(finish);
-    set_text(
-        ui.main,
-        ID_STATUS,
-        "Listening: let go of the talk keys when you are done",
-    );
-    // SAFETY: a timer on our own window.
-    unsafe { SetTimer(Some(ui.main), TIMER_TALK, 30, None) };
+    if uses_microphone {
+        diagnostic_event(ui, json!({"event":"microphone_initializing"}));
+        set_status(ui, label, ArrowTone::Listening, None);
+        if !ui.settings.visual.reduced_motion {
+            unsafe { SetTimer(Some(ui.main), TIMER_WAVE, 60, None); }
+        }
+    } else {
+        sync_server(ui);
+    }
+}
+
+fn finish_talk(ui: &mut Ui) {
+    if let Some(talk) = ui.talking.as_ref() {
+        let _ = talk.finish.send(voice::pointer());
+    }
 }
 
 fn talk_poll(ui: &mut Ui) {
-    if talk_keys_held() {
-        return;
-    }
-    // SAFETY: our own timer and a plain cursor read.
-    unsafe {
-        let _ = KillTimer(Some(ui.main), TIMER_TALK);
-    }
-    if let Some(Talk {
-        finish: Some(finish), ..
-    }) = ui.talking.take()
+    if let Some(talk) = ui.talking.as_mut()
+        && !talk.saw_release_before_hold && !talk_keys_held()
     {
-        let mut p = POINT::default();
-        // SAFETY: valid out pointer.
-        let pointer = unsafe { GetCursorPos(&mut p) }.ok().map(|_| [p.x as f64, p.y as f64]);
-        if finish.send(pointer).is_ok() {
-            set_text(ui.main, ID_STATUS, "Transcribing");
+        let held = talk.started_at.elapsed() >= Duration::from_millis(450);
+        talk.saw_release_before_hold = true;
+        if held {
+            finish_talk(ui);
         }
     }
 }
 
 fn cancel_talk(ui: &mut Ui) {
+    set_mic_level(0.0);
     if ui.talking.take().is_some() {
-        // SAFETY: a timer on our own window.
         unsafe {
             let _ = KillTimer(Some(ui.main), TIMER_TALK);
+            let _ = KillTimer(Some(ui.main), TIMER_WAVE);
         }
     }
 }
 
-// ------------------------------------------------------------------- windows
+fn diagnostic_event(ui: &mut Ui, mut event: Value) {
+    let kind = event["event"].as_str().unwrap_or("").to_string();
+    let name = ui.fsm.state().as_str();
+    let is_voice = ui.voice_event["request_id"].as_u64() == Some(ui.active_req);
+    if is_voice {
+        if let Some(fields) = event.as_object() {
+            for (key, value) in fields {
+                if key != "text" && key != "event" && key != "pointer" && key != "message" {
+                    ui.voice_event[key] = value.clone();
+                }
+            }
+        }
+        match kind.as_str() {
+            "recording_started" => ui.voice_event["microphone_active"] = json!(true),
+            "recording_ended" | "error" | "cancelled" | "listen_idle" => ui.voice_event["microphone_active"] = json!(false),
+            "speech_onset" => ui.voice_event["speech"] = json!(true),
+            "wake_ready" => ui.voice_event["wake_ready"] = json!(true),
+            "recognition_started" => ui.voice_event["provider_ready"] = json!(false),
+            "recognition_ready" => ui.voice_event["provider_ready"] = json!(true),
+            "partial_transcript" => ui.voice_event["partial"] = event["text"].clone(),
+            "transcript" => ui.voice_event["transcript"] = event["text"].clone(),
+            _ => {}
+        }
+        if kind == "audio_level" {
+            set_mic_level(event["rms"].as_f64().unwrap_or(0.0) as f32);
+            // The watchdog refreshes the panel even with reduced motion enabled.
+            return;
+        }
+        if kind == "partial_transcript" {
+            return;
+        }
+        ui.voice_event["last_event"] = json!(kind);
+        if matches!(kind.as_str(), "error" | "recognition_failed" | "failed" | "tts_fallback" | "tts_error") {
+            ui.voice_event["last_error"] = event["message"].clone();
+        }
+        event["req_id"] = json!(ui.active_req);
+        event["state"] = json!(name);
+        event["time_ms"] = json!(std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64);
+        event.as_object_mut().unwrap().remove("text");
+        append_log(&json!({"voice": event}));
+    }
+}
+
+fn voice_update(ui: &mut Ui, event: Value) {
+    let kind = event["event"].as_str().unwrap_or("");
+    diagnostic_event(ui, event.clone());
+    match kind {
+        "recording_started" => {
+            let label = match ui.voice_test {
+                VoiceTest::Wake => "Listening for Hey JARVIS…",
+                VoiceTest::HandsFree if ui.settings.listen_mode == "wake" => "Ready for your command",
+                _ => "Listening…",
+            };
+            ui.fsm.transition(ui.active_req, AgentState::Listening, Some(label));
+            set_status(ui, label, ArrowTone::Listening, None);
+        }
+        "capture_finished" => {
+            cancel_talk(ui);
+            ui.voice_pointer = serde_json::from_value(event["pointer"].clone()).unwrap_or(None);
+            ui.fsm.transition(ui.active_req, AgentState::Transcribing, None);
+            set_status(ui, "Transcribing…", ArrowTone::Thinking, None);
+        }
+        "recognition_ready" if ui.voice_test == VoiceTest::Provider && !event["provider"].as_str().is_some_and(|p| p.starts_with("sherpa:")) => {
+            complete_request(ui, "Speech engine is ready");
+        }
+        "recognition_failed" => {
+            push_log(ui, format!("Speech fallback: {}", event["message"].as_str().unwrap_or("Engine failed")));
+        }
+        "wake_detected" if ui.voice_test == VoiceTest::Wake => finish_talk(ui),
+        "wake_accepted" if ui.voice_test == VoiceTest::Wake => {
+            complete_request(ui, "Hey JARVIS detected");
+            start_voice(ui, VoiceTest::HandsFree, false);
+        }
+        "listen_idle" => {
+            cancel_talk(ui);
+            complete_request(ui, "Listening cycle ended");
+        }
+        "playback_started" => {
+            ui.voice_event["playing"] = json!(true);
+            if !ui.fsm.state().is_active() {
+                set_status(ui, "Speaking…", ArrowTone::Idle, None);
+            }
+        }
+        "playback_finished" => {
+            ui.voice_event["playing"] = json!(false);
+            ui.speech_pending = ui.speech_pending.saturating_sub(1);
+            if !ui.fsm.state().is_active() {
+                set_status(ui, "Ready", ArrowTone::Idle, Some(1000));
+            }
+        }
+        "transcript" => {
+            if ui.voice_test == VoiceTest::HandsFree {
+                note_front(ui);
+            }
+            let text = event["text"].as_str().unwrap_or("");
+            ui.fsm.set_command(ui.active_req, text);
+            push_log(ui, format!("Heard: {text}"));
+            if ui.voice_test == VoiceTest::Recognition {
+                complete_request(ui, "Speech recognized");
+            } else if event["stop"].as_bool().unwrap_or(false) {
+                stop_request(ui);
+            } else if ui.settings.control_enabled {
+                route_request(ui, text.to_string(), ui.voice_pointer);
+            } else {
+                fail_request(ui, "Screen & App Control is off. Enable it in Permissions.".into());
+            }
+        }
+        "vad_test_finished" if ui.voice_event["speech"].as_bool().unwrap_or(false) => {
+            complete_request(ui, "Voice activity detected");
+        }
+        "vad_test_finished" => fail_request(ui, "Voice activity did not reach the configured threshold".into()),
+        "tts_error" if ui.fsm.state() == AgentState::Speaking => {
+            fail_request(ui, event["message"].as_str().unwrap_or("Speech playback failed").into());
+        }
+        "tts_error" => {
+            ui.voice_event["playing"] = json!(false);
+            ui.speech_pending = ui.speech_pending.saturating_sub(1);
+        }
+        "completed" => {
+            if ui.fsm.state() == AgentState::Speaking {
+                ui.voice_event["playing"] = json!(false);
+                ui.speech_pending = ui.speech_pending.saturating_sub(1);
+            }
+            complete_request(ui, event["result"].as_str().unwrap_or("Test complete"));
+        }
+        "error" => {
+            if matches!(ui.voice_test, VoiceTest::Wake | VoiceTest::HandsFree) {
+                ui.listen_after = Instant::now() + Duration::from_secs(2);
+            }
+            fail_request(ui, event["message"].as_str().unwrap_or("Voice request failed").into());
+        }
+        _ => {}
+    }
+    sync_server(ui);
+}
+
+// ------------------------------------------------ sleek floating Arrow HUD
+
+fn premul(r: u8, g: u8, b: u8, a: f32) -> u32 {
+    let a = a.clamp(0.0, 1.0);
+    let ai = (a * 255.0).round() as u32;
+    let ri = (r as f32 * a).round() as u32;
+    let gi = (g as f32 * a).round() as u32;
+    let bi = (b as f32 * a).round() as u32;
+    (ai << 24) | (ri << 16) | (gi << 8) | bi
+}
+
+fn blend_over(dst: u32, r: u8, g: u8, b: u8, a: f32) -> u32 {
+    let a = a.clamp(0.0, 1.0);
+    let da = ((dst >> 24) & 0xFF) as f32 / 255.0;
+    let dr = ((dst >> 16) & 0xFF) as f32 / 255.0;
+    let dg = ((dst >> 8) & 0xFF) as f32 / 255.0;
+    let db = (dst & 0xFF) as f32 / 255.0;
+    let oa = a + da * (1.0 - a);
+    if oa <= 0.0001 {
+        return 0;
+    }
+    let or = (r as f32 / 255.0 * a + dr * (1.0 - a)).clamp(0.0, 1.0);
+    let og = (g as f32 / 255.0 * a + dg * (1.0 - a)).clamp(0.0, 1.0);
+    let ob = (b as f32 / 255.0 * a + db * (1.0 - a)).clamp(0.0, 1.0);
+    (((oa * 255.0).round() as u32) << 24)
+        | (((or * 255.0).round() as u32) << 16)
+        | (((og * 255.0).round() as u32) << 8)
+        | ((ob * 255.0).round() as u32)
+}
+
+fn sd_rounded_rect(px: f32, py: f32, cx: f32, cy: f32, hw: f32, hh: f32, r: f32) -> f32 {
+    let dx = (px - cx).abs() - (hw - r);
+    let dy = (py - cy).abs() - (hh - r);
+    let ox = dx.max(0.0);
+    let oy = dy.max(0.0);
+    (ox * ox + oy * oy).sqrt() + dx.max(dy).min(0.0) - r
+}
+
+/// Record a completed or interrupted motion metric into memory + telemetry.jsonl.
+fn record_motion(ui: &mut Ui, m: MotionMetrics) {
+    ui.motion_metrics.push_back(m);
+    while ui.motion_metrics.len() > 30 {
+        ui.motion_metrics.pop_front();
+    }
+    if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
+        let path = PathBuf::from(dir).join("Freefall").join("telemetry.jsonl");
+        let _ = path.parent().map(std::fs::create_dir_all);
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(f, r#"{{"motion":{}}}"#, m.to_json());
+        }
+    }
+}
+
+/// Show an animated rounded glowing highlight rectangle around a REAL grounded window.
+fn show_target_highlight(ui: &Ui, bounds: [i32; 4], hide_after_ms: u32) {
+    if !ui.settings.visual.target_highlight {
+        return;
+    }
+    let pad = 6;
+    let x = bounds[0] - pad;
+    let y = bounds[1] - pad;
+    let w = (bounds[2] - bounds[0] + pad * 2).clamp(48, 3840);
+    let h = (bounds[3] - bounds[1] + pad * 2).clamp(48, 2160);
+    let (ar, ag, ab) = ui.settings.visual.accent_rgb();
+    let intensity = ui.settings.visual.anim_intensity.clamp(0.2, 1.0);
+
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    unsafe {
+        let screen_dc = GetDC(None);
+        let mem_dc = CreateCompatibleDC(Some(screen_dc));
+        let mut bits = std::ptr::null_mut();
+        let Ok(bmp) = CreateDIBSection(Some(screen_dc), &info, DIB_RGB_COLORS, &mut bits, None, 0) else {
+            let _ = DeleteDC(mem_dc);
+            let _ = ReleaseDC(None, screen_dc);
+            return;
+        };
+        let old_bmp = SelectObject(mem_dc, bmp.into());
+        let pixels = std::slice::from_raw_parts_mut(bits as *mut u32, (w * h) as usize);
+        let cx = w as f32 * 0.5;
+        let cy = h as f32 * 0.5;
+        let hw = cx - 4.0;
+        let hh = cy - 4.0;
+        let radius = 14.0f32.min(hw).min(hh);
+
+        // Only shade the border band (fast O(perimeter) skip for large 2880px windows!).
+        for py_i in 0..h {
+            let py = py_i as f32 + 0.5;
+            let near_y = py_i < 24 || py_i >= h - 24;
+            for px_i in 0..w {
+                if !near_y && px_i >= 24 && px_i < w - 24 {
+                    pixels[(py_i * w + px_i) as usize] = 0;
+                    continue;
+                }
+                let px = px_i as f32 + 0.5;
+                let d = sd_rounded_rect(px, py, cx, cy, hw, hh, radius).abs();
+                let col = if d < 6.5 {
+                    let a = ((1.0 - d / 6.5).powi(2)) * 0.85 * intensity;
+                    premul(ar, ag, ab, a)
+                } else {
+                    0
+                };
+                pixels[(py_i * w + px_i) as usize] = col;
+            }
+        }
+
+        let dst_pos = POINT { x, y };
+        let src_pos = POINT { x: 0, y: 0 };
+        let size = SIZE { cx: w, cy: h };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        let _ = UpdateLayeredWindow(
+            ui.highlight,
+            Some(screen_dc),
+            Some(&dst_pos),
+            Some(&size),
+            Some(mem_dc),
+            Some(&src_pos),
+            COLORREF(0),
+            Some(&blend),
+            ULW_ALPHA,
+        );
+        let _ = ShowWindow(ui.highlight, SW_SHOWNOACTIVATE);
+        let _ = SetWindowPos(
+            ui.highlight,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+        let _ = KillTimer(Some(ui.main), TIMER_HIGHLIGHT_HIDE);
+        SetTimer(Some(ui.main), TIMER_HIGHLIGHT_HIDE, hide_after_ms, None);
+        SelectObject(mem_dc, old_bmp);
+        let _ = DeleteObject(bmp.into());
+        let _ = DeleteDC(mem_dc);
+        let _ = ReleaseDC(None, screen_dc);
+    }
+}
+
+/// Render the exact user-supplied sleek rounded cursor silhouette with live
+/// visual customization (scale, accent, theme, opacity), audio-reactive waveform
+/// bars while listening, and glowing tip halo.
+fn render_arrow_at(ui: &Ui, pos: (f64, f64)) {
+    let text = ui.arrow_text.chars().take(34).collect::<String>();
+    let wave_extra = if ui.arrow_tone == ArrowTone::Listening { 48 } else { 0 };
+    let w = (164 + wave_extra + (text.len().min(34) as i32) * 12).clamp(268, 610);
+    let h = 128;
+    let accent = ui.settings.visual.accent_rgb();
+    let (ar, ag, ab) = match ui.arrow_tone {
+        ArrowTone::Idle => accent,
+        ArrowTone::Listening => (0x22, 0xC5, 0x5E), // Emerald green
+        ArrowTone::Thinking => accent,
+        ArrowTone::Error => (0xEF, 0x44, 0x44),     // Coral red
+    };
+    let is_light = ui.settings.visual.theme == "light";
+    let (pill_r_c, pill_g_c, pill_b_c, text_clr) = if is_light {
+        (248u8, 250u8, 252u8, COLORREF(0x002A_170F))
+    } else {
+        (14u8, 16u8, 23u8, COLORREF(0x00F6_F4F3))
+    };
+    let opacity = ui.settings.visual.opacity.clamp(0.55, 1.0);
+    let intensity = if ui.settings.visual.reduced_motion {
+        0.25
+    } else {
+        ui.settings.visual.anim_intensity.clamp(0.1, 1.0)
+    };
+    let scale = ui.settings.visual.cursor_scale.clamp(0.6, 1.4);
+    let lvl = (mic_level() * 14.0).clamp(0.0, 1.0);
+
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    unsafe {
+        let screen_dc = GetDC(None);
+        let mem_dc = CreateCompatibleDC(Some(screen_dc));
+        let mut bits = std::ptr::null_mut();
+        let Ok(bmp) = CreateDIBSection(Some(screen_dc), &info, DIB_RGB_COLORS, &mut bits, None, 0) else {
+            let _ = DeleteDC(mem_dc);
+            let _ = ReleaseDC(None, screen_dc);
+            return;
+        };
+        let old_bmp = SelectObject(mem_dc, bmp.into());
+        let pixels = std::slice::from_raw_parts_mut(bits as *mut u32, (w * h) as usize);
+
+        let pill_l = 100.0f32;
+        let pill_r = w as f32 - 12.0;
+        let pill_cx = (pill_l + pill_r) * 0.5;
+        let pill_hw = (pill_r - pill_l) * 0.5;
+        let pill_cy = 58.0f32;
+        let pill_hh = 25.0f32;
+
+        let cursor_ox: i32 = 4;
+        let cursor_oy: i32 = 8;
+        let tip_x = (cursor_ox + CURSOR_TIP_X) as f32;
+        let tip_y = (cursor_oy + CURSOR_TIP_Y) as f32;
+        let pulse = 1.0 + if ui.arrow_tone == ArrowTone::Listening {
+            lvl * 0.35 + (ui.wave_phase.sin() * 0.12)
+        } else {
+            0.0
+        };
+
+        for y in 0..h {
+            for x in 0..w {
+                let px = x as f32 + 0.5;
+                let py = y as f32 + 0.5;
+                let mut col = 0u32;
+
+                let pd = sd_rounded_rect(px, py, pill_cx, pill_cy, pill_hw, pill_hh, 25.0);
+                if pd < 9.0 && pd >= 0.0 {
+                    let sh = ((1.0 - pd / 9.0).powi(2)) * 0.32 * opacity;
+                    col = premul(0, 0, 0, sh);
+                }
+                if pd < 1.2 {
+                    let cover = (0.7 - pd).clamp(0.0, 1.0);
+                    col = blend_over(col, pill_r_c, pill_g_c, pill_b_c, cover * opacity);
+                }
+                if pd.abs() < 1.6 {
+                    let border_a = (1.3 - pd.abs()).clamp(0.0, 1.0);
+                    col = blend_over(col, ar, ag, ab, border_a * 0.7 * intensity);
+                }
+
+                // Audio-reactive glowing ring at the cursor tip
+                let ring_r = 13.0 * pulse;
+                let tip_dist = ((px - tip_x).powi(2) + (py - tip_y).powi(2)).sqrt();
+                if tip_dist < ring_r + 10.0 && tip_dist > 4.0 {
+                    let ring = (1.0 - ((tip_dist - ring_r).abs() / 6.5)).clamp(0.0, 1.0);
+                    col = blend_over(col, ar, ag, ab, ring * (0.48 * intensity + lvl * 0.25));
+                }
+
+                // Scaled sampling of the user-supplied cursor mask
+                let mx = ((x - cursor_ox - CURSOR_TIP_X) as f32 / scale + CURSOR_TIP_X as f32).round() as i32;
+                let my = ((y - cursor_oy - CURSOR_TIP_Y) as f32 / scale + CURSOR_TIP_Y as f32).round() as i32;
+                let smx = ((x - cursor_ox - 2 - CURSOR_TIP_X) as f32 / scale + CURSOR_TIP_X as f32).round() as i32;
+                let smy = ((y - cursor_oy - 4 - CURSOR_TIP_Y) as f32 / scale + CURSOR_TIP_Y as f32).round() as i32;
+                if smx >= 0 && smy >= 0 && (smx as usize) < CURSOR_W && (smy as usize) < CURSOR_H {
+                    let sa = CURSOR_OUTLINE[smy as usize * CURSOR_W + smx as usize] as f32 / 255.0;
+                    if sa > 0.01 {
+                        col = blend_over(col, 0, 0, 0, sa * 0.34);
+                    }
+                }
+                if mx >= 0 && my >= 0 && (mx as usize) < CURSOR_W && (my as usize) < CURSOR_H {
+                    let idx = my as usize * CURSOR_W + mx as usize;
+                    let oa = CURSOR_OUTLINE[idx] as f32 / 255.0;
+                    let fa = CURSOR_ALPHA[idx] as f32 / 255.0;
+                    if oa > 0.01 {
+                        col = blend_over(col, 255, 255, 255, oa);
+                    }
+                    if fa > 0.01 {
+                        col = blend_over(col, 10, 11, 15, fa);
+                    }
+                }
+
+                // Real-time audio waveform bars on the right side of the pill when listening
+                if ui.arrow_tone == ArrowTone::Listening && (y >= 42 && y <= 74) {
+                    let base_x = w - 54;
+                    for bar in 0..5 {
+                        let bx = base_x + bar * 8;
+                        if x >= bx && x < bx + 4 {
+                            let wave = (0.35 + 0.65 * (ui.wave_phase + bar as f32 * 0.9).sin().abs()) * (0.28 + lvl * 0.72);
+                            let half_h = (wave * 13.0).max(2.5);
+                            if (py - pill_cy).abs() <= half_h {
+                                col = blend_over(col, ar, ag, ab, 0.95);
+                            }
+                        }
+                    }
+                }
+
+                pixels[(y * w + x) as usize] = col;
+            }
+        }
+
+        let font = CreateFontW(
+            -21,
+            0,
+            0,
+            0,
+            FW_SEMIBOLD.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
+            w!("Segoe UI"),
+        );
+        let old_font = SelectObject(mem_dc, font.into());
+        SetBkMode(mem_dc, TRANSPARENT);
+        SetTextColor(mem_dc, text_clr);
+        let u16_text: Vec<u16> = text.encode_utf16().collect();
+        let _ = TextOutW(mem_dc, 118, 44, &u16_text);
+        SelectObject(mem_dc, old_font);
+        let _ = DeleteObject(font.into());
+
+        for y in 36..82 {
+            for x in 112..(w - 14 - wave_extra) {
+                let p = &mut pixels[(y * w + x) as usize];
+                let r = (*p >> 16) & 0xFF;
+                let g = (*p >> 8) & 0xFF;
+                let b = *p & 0xFF;
+                let a = (*p >> 24) & 0xFF;
+                if a == 0 && (r | g | b) != 0 {
+                    *p = (0xFFu32 << 24) | (r << 16) | (g << 8) | b;
+                }
+            }
+        }
+
+        let mut area = RECT::default();
+        let _ = SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some(&mut area as *mut _ as *mut _),
+            Default::default(),
+        );
+        let dst_x = (pos.0 as i32 - (cursor_ox + CURSOR_TIP_X)).clamp(area.left, (area.right - w).max(area.left));
+        let dst_y = (pos.1 as i32 - (cursor_oy + CURSOR_TIP_Y)).clamp(area.top, (area.bottom - h).max(area.top));
+        let dst_pos = POINT { x: dst_x, y: dst_y };
+        let src_pos = POINT { x: 0, y: 0 };
+        let size = SIZE { cx: w, cy: h };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        let _ = UpdateLayeredWindow(
+            ui.arrow,
+            Some(screen_dc),
+            Some(&dst_pos),
+            Some(&size),
+            Some(mem_dc),
+            Some(&src_pos),
+            COLORREF(0),
+            Some(&blend),
+            ULW_ALPHA,
+        );
+        SelectObject(mem_dc, old_bmp);
+        let _ = DeleteObject(bmp.into());
+        let _ = DeleteDC(mem_dc);
+        let _ = ReleaseDC(None, screen_dc);
+    }
+}
+
+fn show_arrow(ui: &mut Ui, auto_hide_ms: Option<u32>) {
+    let mut cur = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut cur);
+    }
+    let pos = Point2::new(cur.x as f64 + 24.0, cur.y as f64 + 12.0);
+    ui.arrow_pos = pos;
+    ui.arrow_vel = Point2::new(0.0, 0.0);
+    ui.arrow_traj = None;
+    render_arrow_at(ui, (pos.x, pos.y));
+    unsafe {
+        let _ = KillTimer(Some(ui.main), TIMER_ARROW_HIDE);
+        let _ = KillTimer(Some(ui.main), TIMER_ARROW_ANIM);
+        let _ = ShowWindow(ui.arrow, SW_SHOWNOACTIVATE);
+        let _ = SetWindowPos(
+            ui.arrow,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+        if let Some(ms) = auto_hide_ms {
+            SetTimer(Some(ui.main), TIMER_ARROW_HIDE, ms, None);
+        }
+    }
+}
+
+/// Smoothly glide the cursor along a Cubic Bézier trajectory with ease-in-out
+/// and velocity continuity on retargeting (zero hardcoded downward bias!).
+fn glide_arrow_to(ui: &mut Ui, tx: f64, ty: f64, label: &str, tone: ArrowTone, hide_after_ms: u32) {
+    let now = Instant::now();
+    // If retargeting mid-flight, log the interrupted animation metric accurately.
+    if let Some(prev) = ui.arrow_traj.take() {
+        let m = prev.metrics(now, ui.arrow_pos, true);
+        record_motion(ui, m);
+    }
+    ui.arrow_text = label.to_string();
+    ui.arrow_tone = tone;
+    ui.status = label.to_string();
+    sync_server(ui);
+    let from = ui.arrow_pos;
+    let init_vel = Some(ui.arrow_vel).filter(|v| v.x.abs() > 1.0 || v.y.abs() > 1.0);
+    ui.curve_variant = ui.curve_variant.wrapping_add(1);
+    let req_id = ui.active_req;
+    let speed = ui.settings.visual.cursor_speed as f64;
+    let reduced = ui.settings.visual.reduced_motion;
+    let mut traj = BezierTrajectory::plan_with_options(
+        from,
+        Point2::new(tx, ty),
+        init_vel,
+        now,
+        Some(hide_after_ms),
+        ui.curve_variant,
+        req_id,
+        speed,
+        reduced,
+    );
+    let (p0, _, _) = traj.sample_mut(now);
+    ui.arrow_traj = Some(traj);
+    render_arrow_at(ui, (p0.x, p0.y));
+    unsafe {
+        let _ = KillTimer(Some(ui.main), TIMER_ARROW_HIDE);
+        let _ = ShowWindow(ui.arrow, SW_SHOWNOACTIVATE);
+        let _ = SetWindowPos(
+            ui.arrow,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+        SetTimer(Some(ui.main), TIMER_ARROW_ANIM, 16, None);
+    }
+}
+
+fn arrow_anim_tick(ui: &mut Ui) {
+    let now = Instant::now();
+    let Some(mut traj) = ui.arrow_traj else {
+        unsafe {
+            let _ = KillTimer(Some(ui.main), TIMER_ARROW_ANIM);
+        }
+        return;
+    };
+    let (pos, vel, done) = traj.sample_mut(now);
+    ui.arrow_pos = pos;
+    ui.arrow_vel = vel;
+    ui.arrow_traj = Some(traj);
+    render_arrow_at(ui, (pos.x, pos.y));
+    if done {
+        let hide_ms = traj.hide_after_ms().unwrap_or(1400);
+        let m = traj.metrics(now, pos, false);
+        ui.arrow_traj = None;
+        ui.arrow_vel = Point2::new(0.0, 0.0);
+        record_motion(ui, m);
+        sync_server(ui);
+        unsafe {
+            let _ = KillTimer(Some(ui.main), TIMER_ARROW_ANIM);
+            SetTimer(Some(ui.main), TIMER_ARROW_HIDE, hide_ms, None);
+        }
+    }
+}
+
+fn hide_arrow(ui: &Ui) {
+    unsafe {
+        let _ = KillTimer(Some(ui.main), TIMER_ARROW_HIDE);
+        let _ = ShowWindow(ui.arrow, SW_HIDE);
+    }
+}
+
+// ------------------------------------------------------------ action handling
+
+fn apply_settings(ui: &mut Ui, mut s: Settings, key: String) {
+    if s.drive_allowed && !ui.settings.drive_allowed {
+        let ok = message_box(
+            ui.main,
+            "Drive mode uses your real mouse and keyboard. Touching them takes over, and Esc twice stops everything. Allow it?",
+            MB_YESNO | MB_ICONWARNING,
+        ) == IDYES;
+        if !ok {
+            s.drive_allowed = false;
+            if s.mode == Mode::Drive {
+                s.mode = Mode::Background;
+            }
+        }
+    }
+    if !key.is_empty() {
+        if let Some(env) = app::key_env(&s.model) {
+            match write_key(env, &key) {
+                Ok(()) => push_log(ui, format!("Key saved as {env} in Credential Manager.")),
+                Err(e) => push_log(ui, e),
+            }
+        } else {
+            push_log(ui, "This brain needs no API key; key was not saved.".into());
+        }
+    }
+    if ui.settings.speak && !s.speak {
+        ui.speech_cancel.store(true, Ordering::Release);
+        ui.speech_pending = 0;
+        ui.voice_event["playing"] = json!(false);
+    }
+    let listening_changed = s.listen_mode != ui.settings.listen_mode || s.input_device != ui.settings.input_device
+        || s.voice_enabled != ui.settings.voice_enabled || s.stt != ui.settings.stt
+        || s.reduce_rumble != ui.settings.reduce_rumble || s.vad_sensitivity != ui.settings.vad_sensitivity
+        || s.endpoint_ms != ui.settings.endpoint_ms;
+    if listening_changed || !s.voice_enabled || !s.control_enabled || s.model != ui.settings.model || s.stt != ui.settings.stt
+        || s.mode != ui.settings.mode || s.private != ui.settings.private
+    {
+        if ui.fsm.state().is_active() {
+            stop_request(ui);
+        }
+    }
+    let changed_worker_settings = s.model != ui.settings.model || s.stt != ui.settings.stt
+        || s.mode != ui.settings.mode || s.private != ui.settings.private || s.drive_allowed != ui.settings.drive_allowed;
+    if listening_changed {
+        ui.auto_paused = false;
+        ui.listen_after = Instant::now();
+    }
+    save_settings(&s);
+    ui.settings = s.clone();
+    if changed_worker_settings {
+        let _ = ui.worker.send(ToWorker::Reconfigure(s));
+    }
+    push_log(ui, "Settings saved.".into());
+    sync_server(ui);
+}
+
+fn post_fast(hwnd_raw: isize, tx: &Sender<FastEvent>, ev: FastEvent) {
+    if tx.send(ev).is_ok() {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(hwnd_raw as *mut _)), WM_FAST_EVENT, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// Execute a deterministic Jarvis action with real UIA/Win32 grounding and
+/// closed-loop post-action verification off the UI thread.
+fn run_fast_action(req_id: u64, action: jarvis::FastAction, front: Option<isize>, hwnd_raw: isize, tx: Sender<FastEvent>, cancel: Arc<AtomicBool>) {
+    std::thread::spawn(move || {
+        let _ = win::init();
+        let exes: Vec<&str> = action.verify_exes.clone();
+        let titles: Vec<&str> = action.verify_titles.clone();
+
+        match action.kind {
+            ActionKind::MinimizeActive | ActionKind::MaximizeActive | ActionKind::CloseActive => {
+                post_fast(
+                    hwnd_raw,
+                    &tx,
+                    FastEvent::State {
+                        req_id,
+                        state: AgentState::Executing,
+                        label: action.label.clone(),
+                        tone: ArrowTone::Thinking,
+                    },
+                );
+                let target_hwnd = front.unwrap_or(0);
+                if cancel.load(Ordering::Acquire) {
+                    return;
+                }
+                match win::ground::perform_window_action(&action.kind, target_hwnd) {
+                    Ok(g) => {
+                        let done_label = match action.kind {
+                            ActionKind::MinimizeActive => "Minimized window",
+                            ActionKind::MaximizeActive => "Maximized window",
+                            ActionKind::CloseActive => "Closed window",
+                            _ => "Done",
+                        };
+                        post_fast(
+                            hwnd_raw,
+                            &tx,
+                            FastEvent::MoveToWindow {
+                                req_id,
+                                bounds: g.bounds,
+                                label: done_label.into(),
+                                tone: ArrowTone::Idle,
+                                final_state: AgentState::Completed,
+                                hide_after_ms: 1400,
+                                log: format!("Done: {done_label} ({})", g.title),
+                            },
+                        );
+                    }
+                    Err(e) => post_fast(
+                        hwnd_raw,
+                        &tx,
+                        FastEvent::Finish {
+                            req_id,
+                            state: AgentState::Failed,
+                            label: e.clone(),
+                            tone: ArrowTone::Error,
+                            hide_after_ms: 2800,
+                            log: format!("Error: {e}"),
+                        },
+                    ),
+                }
+            }
+            ActionKind::SetVolume(_) | ActionKind::Mute(_) | ActionKind::Media(_) |
+            ActionKind::Screenshot | ActionKind::SwitchWindow => {
+                post_fast(hwnd_raw, &tx, FastEvent::State {
+                    req_id, state: AgentState::Executing, label: action.label, tone: ArrowTone::Thinking,
+                });
+                if cancel.load(Ordering::Acquire) {
+                    return;
+                }
+                let result = match action.kind {
+                    ActionKind::Screenshot | ActionKind::SwitchWindow => {
+                        win::ground::desktop_action(&action.kind, || cancel.load(Ordering::Acquire))
+                    }
+                    _ => win::ground::perform_audio_action(&action.kind),
+                };
+                let (state, tone, label) = match result {
+                    Ok(label) => (AgentState::Completed, ArrowTone::Idle, label),
+                    Err(label) => (AgentState::Failed, ArrowTone::Error, label),
+                };
+                post_fast(hwnd_raw, &tx, FastEvent::Finish {
+                    req_id, state, tone, log: label.clone(), label, hide_after_ms: 1600,
+                });
+            }
+            ActionKind::Launch | ActionKind::OpenUrl => {
+                // Phase 1: Observe existing windows & try real UIA taskbar lookup (no fake coords!).
+                let before: Vec<isize> = win::ground::matching_windows(&exes, &titles)
+                    .into_iter()
+                    .map(|w| w.hwnd)
+                    .collect();
+                let taskbar_hint = win::ground::locate_taskbar_button(&titles);
+
+                // Phase 2: Execute via Windows Shell (and cancel any prior thinking state).
+                post_fast(
+                    hwnd_raw,
+                    &tx,
+                    FastEvent::State {
+                        req_id,
+                        state: AgentState::Executing,
+                        label: action.label.clone(),
+                        tone: ArrowTone::Thinking,
+                    },
+                );
+                if cancel.load(Ordering::Acquire) {
+                    return;
+                }
+                if let Err(e) = jarvis::launch(&action) {
+                    post_fast(
+                        hwnd_raw,
+                        &tx,
+                        FastEvent::Finish {
+                            req_id,
+                            state: AgentState::Failed,
+                            label: e.clone(),
+                            tone: ArrowTone::Error,
+                            hide_after_ms: 3000,
+                            log: format!("Error: {e}"),
+                        },
+                    );
+                    return;
+                }
+
+                // Phase 3: Closed-loop verification against the real desktop.
+                post_fast(
+                    hwnd_raw,
+                    &tx,
+                    FastEvent::State {
+                        req_id,
+                        state: AgentState::Verifying,
+                        label: format!("Verifying {}…", action.subject),
+                        tone: ArrowTone::Thinking,
+                    },
+                );
+                if let Some(win_found) = win::ground::verify_window(&before, &exes, &titles, Duration::from_secs(6)) {
+                    let msg = if win_found.is_profile_picker {
+                        format!("{} profile picker open", action.subject)
+                    } else {
+                        format!("Opened {}", action.subject)
+                    };
+                    post_fast(
+                        hwnd_raw,
+                        &tx,
+                        FastEvent::MoveToWindow {
+                            req_id,
+                            bounds: win_found.bounds,
+                            label: msg.clone(),
+                            tone: ArrowTone::Idle,
+                            final_state: AgentState::Completed,
+                            hide_after_ms: 1700,
+                            log: format!("Done: {msg} [{}]", win_found.source),
+                        },
+                    );
+                } else {
+                    let label = format!("{} launched, but window verification timed out", action.subject);
+                    if let Some(tb) = taskbar_hint {
+                        post_fast(hwnd_raw, &tx, FastEvent::MoveToWindow {
+                            req_id, bounds: tb.bounds, label: label.clone(), tone: ArrowTone::Error,
+                            final_state: AgentState::Failed, hide_after_ms: 3000, log: label,
+                        });
+                    } else {
+                        post_fast(hwnd_raw, &tx, FastEvent::Finish {
+                            req_id, state: AgentState::Failed, label: label.clone(), tone: ArrowTone::Error,
+                            hide_after_ms: 3000, log: label,
+                        });
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn drain_fast_events(ui: &mut Ui) {
+    while let Ok(ev) = ui.fast_rx.try_recv() {
+        if !ui.fsm.state().is_active() {
+            continue;
+        }
+        match ev {
+            FastEvent::State {
+                req_id,
+                state,
+                label,
+                tone,
+            } => {
+                if !ui.fsm.transition(req_id, state, Some(&label)) {
+                    continue;
+                }
+                diagnostic_event(ui, json!({"event":state.as_str()}));
+                set_status(ui, &label, tone, None);
+            }
+            FastEvent::MoveToWindow {
+                req_id,
+                bounds,
+                label,
+                tone,
+                final_state,
+                hide_after_ms,
+                log,
+            } => {
+                if !ui.fsm.transition(req_id, final_state, Some(&label)) {
+                    continue;
+                }
+                diagnostic_event(ui, json!({"event":final_state.as_str(),"result":label,"message":log}));
+                push_log(ui, log);
+                show_target_highlight(ui, bounds, hide_after_ms);
+                if ui.settings.visual.sound_effects && final_state == AgentState::Completed {
+                    #[link(name = "user32")]
+                    unsafe extern "system" {
+                        fn MessageBeep(utype: u32) -> i32;
+                    }
+                    unsafe { let _ = MessageBeep(0); }
+                }
+                let pt = window_ack_point(bounds);
+                glide_arrow_to(ui, pt.x, pt.y, &label, tone, hide_after_ms);
+            }
+            FastEvent::Finish {
+                req_id,
+                state,
+                label,
+                tone,
+                hide_after_ms,
+                log,
+            } => {
+                if !ui.fsm.transition(req_id, state, Some(&label)) {
+                    continue;
+                }
+                diagnostic_event(ui, json!({"event":state.as_str(), "result":label, "message":log}));
+                set_status(ui, &label, tone, Some(hide_after_ms));
+                push_log(ui, log);
+            }
+        }
+    }
+}
+
+fn stop_request(ui: &mut Ui) {
+    ui.auto_paused = true;
+    abort_request(ui);
+    let _ = ui.worker.send(ToWorker::Stop);
+    diagnostic_event(ui, json!({"event":"cancelled"}));
+    draw_ink(ui, app::Ink::Clear);
+    ui.active_req = ui.fsm.cancel(Some("Stopped"));
+    set_status(ui, "Interrupted", ArrowTone::Idle, Some(1500));
+}
+
+fn route_request(ui: &mut Ui, text: String, pointer: voice::Pointer) {
+    if matches!(ui.settings.mode, Mode::Background | Mode::Drive)
+        && ui.settings.private.trim().is_empty()
+        && let Some(action) = jarvis::match_fast(&text)
+    {
+        if action.kind == ActionKind::CloseActive
+            && message_box(ui.main, "Close the active window? Unsaved work may be affected.", MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) != IDOK
+        {
+            complete_request(ui, "Window close cancelled");
+            return;
+        }
+        diagnostic_event(ui, json!({"event":"intent_recognized", "intent":format!("{:?}", action.kind)}));
+        let label = format!("Finding {}…", action.subject);
+        ui.fsm.transition(ui.active_req, AgentState::Locating, Some(&label));
+        set_status(ui, &label, ArrowTone::Thinking, None);
+        run_fast_action(ui.active_req, action, ui.front, ui.main.0 as isize, ui.fast_tx.clone(), ui.request_cancel.clone());
+        return;
+    }
+    diagnostic_event(ui, json!({"event":"intent_recognized","intent":"Brain task"}));
+    ui.fsm.transition(ui.active_req, AgentState::Reasoning, Some("Preparing brain request…"));
+    ui.fsm.set_deadline(Duration::from_secs(50), "Brain request startup timed out");
+    let _ = ui.worker.send(ToWorker::Target(ui.front));
+    if ui.worker.send(ToWorker::Task { id: ui.active_req, text, pointer, cancel: ui.request_cancel.clone() }).is_err() {
+        fail_request(ui, "Brain worker is unavailable".into());
+        return;
+    }
+    set_status(ui, "Preparing brain request…", ArrowTone::Thinking, None);
+}
+
+fn drain_actions(ui: &mut Ui) {
+    while let Ok(action) = ui.actions.try_recv() {
+        match action {
+            UiAction::Save { settings, key } => apply_settings(ui, settings, key),
+            UiAction::Task(text) => {
+                if !ui.settings.control_enabled {
+                    push_log(ui, "Screen & App Control is off. Enable it in Permissions.".into());
+                    set_status(ui, "Control is off", ArrowTone::Error, Some(2600));
+                    continue;
+                }
+                note_front(ui);
+                begin_request(ui, "text", &text, AgentState::Reasoning, "Preparing request…");
+                draw_ink(ui, app::Ink::Clear);
+                push_log(ui, format!("> {text}"));
+                route_request(ui, text, None);
+            }
+            UiAction::ToggleTalk => toggle_talk(ui),
+            UiAction::Stop => stop_request(ui),
+            UiAction::VoiceTest(test) => match test.as_str() {
+                "devices" => refresh_inputs(ui.post.clone()),
+                "mic" => start_voice(ui, VoiceTest::Microphone, true),
+                "vad" => start_voice(ui, VoiceTest::Activity, false),
+                "recognition" => start_voice(ui, VoiceTest::Recognition, true),
+                "pipeline" => start_voice(ui, VoiceTest::Pipeline, false),
+                "manual" => start_voice(ui, VoiceTest::Pipeline, true),
+                "probe" => start_voice(ui, VoiceTest::Provider, true),
+                "ai" => start_voice(ui, VoiceTest::Ai, true),
+                "tts" => {
+                    let id = begin_request(ui, "voice_test", "", AgentState::Speaking, "Testing text-to-speech…");
+                    ui.voice_event = json!({"request_id":id});
+                    enqueue_speech(ui, super::speaker::TEST_PHRASE.into(), true);
+                }
+                _ => {}
+            },
+        }
+    }
+}
+
+fn request_event(ui: &mut Ui, event: ToUi) {
+    match event {
+        ToUi::Status(s) if !matches!(s.as_str(), "Ready" | "Listening" | "Paused") => {
+            set_status(ui, &s, ArrowTone::Thinking, None);
+        }
+        ToUi::Say(text) => {
+            diagnostic_event(ui, json!({"event":"brain_reply","reply":text}));
+            push_log(ui, text.clone());
+            if ui.settings.speak {
+                enqueue_speech(ui, text, false);
+            }
+        }
+        ToUi::Point(at, line) => {
+            diagnostic_event(ui, json!({"event":"action_execution"}));
+            show_point(ui, at, line);
+        }
+        ToUi::Consent { text, reply } => {
+            ui.fsm.set_deadline(Duration::from_secs(305), "Brain sharing consent expired");
+            let accepted = message_box(ui.main, &text, MB_OKCANCEL | MB_ICONINFORMATION | MB_DEFBUTTON2) == IDOK;
+            let _ = reply.send(accepted);
+            if ui.fsm.state().is_active() {
+                ui.fsm.set_deadline(Duration::from_secs(20), "Brain IPC submission timed out");
+            }
+        }
+        ToUi::Confirm { summary, seconds, reply } => show_confirm(ui, summary, seconds, reply),
+        ToUi::Ink(ink) => draw_ink(ui, ink),
+        _ => {}
+    }
+}
+
+fn refresh_inputs(report: Arc<dyn Fn(ToUi) + Send + Sync>) {
+    std::thread::spawn(move || {
+        let result = match voice::devices(windows::Win32::Media::Audio::eCapture) {
+            Ok(devices) => json!({"devices":devices}),
+            Err(e) => json!({"error":format!("Could not list recording devices: {e}")}),
+        };
+        let mut result = result;
+        match voice::devices(windows::Win32::Media::Audio::eRender) {
+            Ok(devices) => result["outputs"] = json!(devices),
+            Err(error) => result["output_error"] = json!(format!("Could not list speakers: {error}")),
+        }
+        report(ToUi::Microphones(result));
+    });
+}
+
+fn drain_worker(ui: &mut Ui) {
+    while let Ok(m) = ui.from_worker.try_recv() {
+        match m {
+            ToUi::Voice { id, event } if id == ui.active_req && (ui.fsm.state().is_active()
+                || matches!(event["event"].as_str(), Some("tts_ready" | "tts_fallback" | "tts_error" | "playback_started" | "playback_finished"))) => {
+                voice_update(ui, event);
+            }
+            ToUi::Request { id, update } if id == ui.active_req && ui.fsm.state().is_active() => match update {
+                RequestUpdate::Stage(stage) => {
+                    if stage == "brain_response" && ui.voice_event["request_id"] == json!(id) {
+                        if ui.voice_event["brain_responded"] == json!(true) {
+                            continue;
+                        }
+                        ui.voice_event["brain_responded"] = json!(true);
+                    }
+                    diagnostic_event(ui, json!({"event":stage}));
+                    match stage {
+                        "brain_starting" => ui.fsm.set_deadline(Duration::from_secs(35), "Brain subprocess startup timed out"),
+                        "connecting" => ui.fsm.set_deadline(Duration::from_secs(15), "Brain IPC handshake timed out"),
+                        "request_submitted" => {
+                            ui.fsm.transition(id, AgentState::Reasoning, None);
+                            set_status(ui, "Thinking…", ArrowTone::Thinking, None);
+                        }
+                        _ => {}
+                    }
+                }
+                RequestUpdate::Event(event) => request_event(ui, *event),
+                RequestUpdate::Done(title) => {
+                    push_log(ui, format!("Done: {title}"));
+                    complete_request(ui, "Done");
+                }
+                RequestUpdate::Failed(e) => fail_request(ui, e),
+            },
+            ToUi::Line(line) => push_log(ui, line),
+            ToUi::Microphones(inputs) => ui.server.update(|s| s.inputs = inputs),
+            _ => {}
+        }
+    }
+}
+
+// ------------------------------------------------ tray, confirm, overlay, ink
 
 fn wide(s: &str) -> HSTRING {
     HSTRING::from(s)
 }
 
-fn control(parent: HWND, class: PCWSTR, text: &str, style: u32, ex: WINDOW_EX_STYLE, r: [i32; 4], id: i32) -> HWND {
-    // SAFETY: a child window of our own top-level window.
-    let h = unsafe {
-        CreateWindowExW(
-            ex,
-            class,
-            &wide(text),
-            WINDOW_STYLE(style) | WS_CHILD | WS_VISIBLE,
-            r[0],
-            r[1],
-            r[2],
-            r[3],
-            Some(parent),
-            Some(HMENU(id as usize as *mut _)),
-            None,
-            None,
-        )
-    }
-    .unwrap_or_default();
-    // SAFETY: the stock GUI font, never deleted.
-    unsafe {
-        let font = GetStockObject(DEFAULT_GUI_FONT);
-        SendMessageW(h, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
-    }
-    h
-}
-
 fn item(parent: HWND, id: i32) -> HWND {
-    // SAFETY: a child of our own window, or null.
     unsafe { GetDlgItem(Some(parent), id) }.unwrap_or_default()
 }
 
 fn set_text(parent: HWND, id: i32, text: &str) {
-    // SAFETY: a child of our own window.
     unsafe {
         let _ = SetWindowTextW(item(parent, id), &wide(text));
     }
 }
 
-fn get_text(parent: HWND, id: i32) -> String {
-    let h = item(parent, id);
-    // SAFETY: the buffer holds len + 1 u16s.
-    unsafe {
-        let len = GetWindowTextLengthW(h).max(0) as usize;
-        let mut buf = vec![0u16; len + 1];
-        let n = GetWindowTextW(h, &mut buf).max(0) as usize;
-        String::from_utf16_lossy(&buf[..n])
-    }
-}
-
-fn append_history(main: HWND, line: &str) {
-    let h = item(main, ID_HISTORY);
-    // SAFETY: an edit control of ours; EM_SETSEL to the end then EM_REPLACESEL.
-    unsafe {
-        let len = GetWindowTextLengthW(h);
-        SendMessageW(h, EM_SETSEL, Some(WPARAM(len as usize)), Some(LPARAM(len as isize)));
-        let text = wide(&format!("{line}\r\n"));
-        SendMessageW(h, EM_REPLACESEL, Some(WPARAM(0)), Some(LPARAM(text.as_ptr() as isize)));
-    }
-}
-
-fn build_main(h: HWND, s: &Settings, talk_keys: &str) {
-    let es = (ES_AUTOHSCROLL | ES_LEFT) as u32;
-    control(
-        h,
-        w!("STATIC"),
-        &format!("Ask Freefall, or hold {talk_keys} to talk. Esc twice stops everything."),
-        0,
-        Default::default(),
-        [12, 10, 456, 18],
-        0,
-    );
-    control(
-        h,
-        w!("EDIT"),
-        "",
-        es | WS_TABSTOP.0 | WS_BORDER.0,
-        Default::default(),
-        [12, 32, 300, 24],
-        ID_ASK,
-    );
-    control(
-        h,
-        w!("BUTTON"),
-        "Send",
-        BS_DEFPUSHBUTTON as u32 | WS_TABSTOP.0,
-        Default::default(),
-        [318, 32, 70, 24],
-        ID_SEND,
-    );
-    control(
-        h,
-        w!("BUTTON"),
-        "Stop",
-        BS_PUSHBUTTON as u32 | WS_TABSTOP.0,
-        Default::default(),
-        [394, 32, 70, 24],
-        ID_STOP,
-    );
-    let combo = control(
-        h,
-        w!("COMBOBOX"),
-        "",
-        (CBS_DROPDOWNLIST as u32) | WS_TABSTOP.0 | WS_VSCROLL.0,
-        Default::default(),
-        [12, 64, 452, 200],
-        ID_MODE,
-    );
-    for (i, m) in app::modes(s.drive_allowed).into_iter().enumerate() {
-        // SAFETY: a combo box of ours; the strings are copied.
-        unsafe {
-            SendMessageW(
-                combo,
-                CB_ADDSTRING,
-                Some(WPARAM(0)),
-                Some(LPARAM(wide(app::mode_name(m)).as_ptr() as isize)),
-            );
-            if m == s.mode {
-                SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(i)), None);
-            }
-        }
-    }
-    control(
-        h,
-        w!("STATIC"),
-        "Ready",
-        0,
-        Default::default(),
-        [12, 94, 452, 18],
-        ID_STATUS,
-    );
-    control(
-        h,
-        w!("EDIT"),
-        "",
-        (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32 | WS_VSCROLL.0 | WS_BORDER.0 | WS_TABSTOP.0,
-        Default::default(),
-        [12, 116, 452, 150],
-        ID_HISTORY,
-    );
-    control(
-        h,
-        w!("STATIC"),
-        "Model (vendor:model, or fake:demo with no key)",
-        0,
-        Default::default(),
-        [12, 276, 452, 18],
-        0,
-    );
-    control(
-        h,
-        w!("EDIT"),
-        &s.model,
-        es | WS_TABSTOP.0 | WS_BORDER.0,
-        Default::default(),
-        [12, 296, 452, 24],
-        ID_MODEL,
-    );
-    control(
-        h,
-        w!("STATIC"),
-        "Key (saved in Windows Credential Manager, given only to the brain)",
-        0,
-        Default::default(),
-        [12, 326, 452, 18],
-        0,
-    );
-    control(
-        h,
-        w!("EDIT"),
-        "",
-        es | ES_PASSWORD as u32 | WS_TABSTOP.0 | WS_BORDER.0,
-        Default::default(),
-        [12, 346, 452, 24],
-        ID_KEY,
-    );
-    control(
-        h,
-        w!("STATIC"),
-        "Private mode: share and read only this app (e.g. notepad); empty = full screen",
-        0,
-        Default::default(),
-        [12, 376, 452, 18],
-        0,
-    );
-    control(
-        h,
-        w!("EDIT"),
-        &s.private,
-        es | WS_TABSTOP.0 | WS_BORDER.0,
-        Default::default(),
-        [12, 396, 452, 24],
-        ID_PRIVATE,
-    );
-    control(
-        h,
-        w!("BUTTON"),
-        "Allow Drive mode (real mouse and keyboard)",
-        BS_AUTOCHECKBOX as u32 | WS_TABSTOP.0,
-        Default::default(),
-        [12, 428, 330, 22],
-        ID_DRIVE,
-    );
-    control(
-        h,
-        w!("BUTTON"),
-        "Speak replies (Windows voice, on this computer)",
-        BS_AUTOCHECKBOX as u32 | WS_TABSTOP.0,
-        Default::default(),
-        [12, 452, 330, 22],
-        ID_SPEAK,
-    );
-    if s.speak {
-        // SAFETY: a check box of ours.
-        unsafe { SendMessageW(item(h, ID_SPEAK), BM_SETCHECK, Some(WPARAM(1)), None) };
-    }
-    if s.drive_allowed {
-        // SAFETY: a check box of ours.
-        unsafe { SendMessageW(item(h, ID_DRIVE), BM_SETCHECK, Some(WPARAM(1)), None) };
-    }
-    control(
-        h,
-        w!("BUTTON"),
-        "Save",
-        BS_PUSHBUTTON as u32 | WS_TABSTOP.0,
-        Default::default(),
-        [394, 426, 70, 24],
-        ID_SAVE,
-    );
-}
-
-fn save_from_window(ui: &mut Ui) {
-    let model = get_text(ui.main, ID_MODEL).trim().to_string();
-    let key = get_text(ui.main, ID_KEY);
-    // SAFETY: a check box of ours.
-    let drive = unsafe { SendMessageW(item(ui.main, ID_DRIVE), BM_GETCHECK, None, None) }.0 == 1;
-    if drive && !ui.settings.drive_allowed {
-        let ok = message_box(
-            ui.main,
-            "Drive mode uses your real mouse and keyboard, like a person. Touching the mouse or keyboard takes over, and Esc twice stops everything. Allow it?",
-            MB_YESNO | MB_ICONWARNING,
-        ) == IDYES;
-        if !ok {
-            // SAFETY: a check box of ours.
-            unsafe { SendMessageW(item(ui.main, ID_DRIVE), BM_SETCHECK, Some(WPARAM(0)), None) };
-            return;
-        }
-    }
-    if !key.is_empty() {
-        let Some(env) = app::key_env(&model) else {
-            append_history(ui.main, "This model needs no key; the key was not saved.");
-            return;
-        };
-        if let Err(e) = write_key(env, &key) {
-            append_history(ui.main, &e);
-            return;
-        }
-        set_text(ui.main, ID_KEY, "");
-        append_history(ui.main, &format!("Key saved as {env} in Credential Manager."));
-    }
-    let mut s = ui.settings.clone();
-    s.model = if model.is_empty() {
-        app::DEMO_MODEL.into()
-    } else {
-        model
-    };
-    s.drive_allowed = drive;
-    s.private = get_text(ui.main, ID_PRIVATE).trim().to_string();
-    // SAFETY: a check box of ours.
-    s.speak = unsafe { SendMessageW(item(ui.main, ID_SPEAK), BM_GETCHECK, None, None) }.0 == 1;
-    if !s.speak {
-        let _ = ui.voice.send(None);
-    }
-    if !drive && s.mode == Mode::Drive {
-        s.mode = Mode::Background;
-    }
-    save_settings(&s);
-    ui.settings = s.clone();
-    cancel_talk(ui);
-    let _ = ui.worker.send(ToWorker::Reconfigure(s));
-    append_history(ui.main, "Saved. The next ask uses these settings.");
-}
-
 fn message_box(owner: HWND, text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
-    // SAFETY: plain strings, our own window as owner.
     unsafe { MessageBoxW(Some(owner), &wide(text), w!("Freefall"), style | MB_SETFOREGROUND) }
-}
-
-fn on_command(ui: &mut Ui, id: i32, code: u32) {
-    match id {
-        ID_SEND => {
-            let text = get_text(ui.main, ID_ASK).trim().to_string();
-            if text.is_empty() || ui.task_pending {
-                return;
-            }
-            cancel_talk(ui);
-            draw_ink(ui, app::Ink::Clear);
-            let _ = ui.worker.send(ToWorker::Target(ui.front));
-            ui.task_pending = ui.worker.send(ToWorker::Task(text)).is_ok();
-        }
-        ID_STOP => {
-            cancel_talk(ui);
-            draw_ink(ui, app::Ink::Clear);
-            let _ = ui.voice.send(None);
-            let _ = ui.worker.send(ToWorker::Stop);
-        }
-        ID_MODE if code == CBN_SELCHANGE => {
-            // SAFETY: a combo box of ours.
-            let i = unsafe { SendMessageW(item(ui.main, ID_MODE), CB_GETCURSEL, None, None) }.0;
-            if let Some(m) = app::modes(ui.settings.drive_allowed).get(i as usize).copied() {
-                ui.settings.mode = m;
-                save_settings(&ui.settings);
-                cancel_talk(ui);
-                let _ = ui.worker.send(ToWorker::Mode(m));
-            }
-        }
-        ID_SAVE => save_from_window(ui),
-        ID_NOW | ID_CANCEL => answer_confirm(ui, id == ID_NOW),
-        _ => {}
-    }
 }
 
 fn answer_confirm(ui: &mut Ui, approved: bool) {
     if let Some((reply, _, _)) = ui.pending.take() {
         let _ = reply.send(approved);
     }
-    // SAFETY: our own windows.
     unsafe {
         let _ = KillTimer(Some(ui.main), TIMER_COUNTDOWN);
         let _ = ShowWindow(ui.confirm, SW_HIDE);
@@ -1113,7 +2127,7 @@ fn countdown_tick(ui: &mut Ui) {
     let Some((_, until, summary)) = &ui.pending else { return };
     let left = until.saturating_duration_since(Instant::now()).as_secs_f64();
     if left <= 0.0 {
-        return answer_confirm(ui, false); // as on macOS: no choice, not done
+        return answer_confirm(ui, false);
     }
     set_text(ui.confirm, ID_STATUS, &app::countdown_text(summary, left));
 }
@@ -1124,7 +2138,6 @@ fn show_confirm(ui: &mut Ui, summary: String, seconds: f64, reply: Sender<bool>)
     }
     ui.pending = Some((reply, Instant::now() + Duration::from_secs_f64(seconds), summary));
     countdown_tick(ui);
-    // SAFETY: our own windows and timer.
     unsafe {
         let _ = ShowWindow(ui.confirm, SW_SHOWNOACTIVATE);
         let _ = SetWindowPos(
@@ -1141,113 +2154,36 @@ fn show_confirm(ui: &mut Ui, summary: String, seconds: f64, reply: Sender<bool>)
 }
 
 fn show_point(ui: &mut Ui, at: Option<[f64; 2]>, line: String) {
-    ui.point = at.map(|p| (p, line));
-    // SAFETY: our own layered window.
-    unsafe {
-        match &ui.point {
-            Some((p, _)) => {
-                let _ = SetWindowPos(
-                    ui.overlay,
-                    Some(HWND_TOPMOST),
-                    p[0] as i32 - 14,
-                    p[1] as i32 - 14,
-                    360,
-                    32,
-                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                );
-                let _ = InvalidateRect(Some(ui.overlay), None, true);
-            }
-            None => {
-                let _ = ShowWindow(ui.overlay, SW_HIDE);
-            }
-        }
+    ui.point = at.map(|p| (p, line.clone()));
+    if let Some([x, y]) = at {
+        let short = line.chars().take(28).collect::<String>();
+        glide_arrow_to(ui, x, y, &short, ArrowTone::Thinking, 1800);
     }
-}
-
-fn drain_worker(ui: &mut Ui) {
-    while let Ok(m) = ui.from_worker.try_recv() {
-        match m {
-            ToUi::Status(s) => set_text(ui.main, ID_STATUS, &s),
-            ToUi::Line(l) if !l.is_empty() => append_history(ui.main, &l),
-            ToUi::Say(text) => {
-                append_history(ui.main, &text);
-                if ui.settings.speak {
-                    let _ = ui.voice.send(Some(text));
-                }
-            }
-            ToUi::Line(_) => {}
-            ToUi::Point(at, line) => show_point(ui, at, line),
-            ToUi::Consent { text, reply } => {
-                let accepted = message_box(ui.main, &text, MB_OKCANCEL | MB_ICONINFORMATION | MB_DEFBUTTON2) == IDOK;
-                let _ = reply.send(accepted);
-            }
-            ToUi::TalkReady { id, ready } => talk_ready(ui, id, ready),
-            ToUi::TaskSent { text, sent } => {
-                ui.task_pending = false;
-                if sent {
-                    if get_text(ui.main, ID_ASK).trim() == text {
-                        set_text(ui.main, ID_ASK, "");
-                    }
-                    append_history(ui.main, &format!("> {text}"));
-                }
-            }
-            ToUi::Confirm {
-                summary,
-                seconds,
-                reply,
-            } => show_confirm(ui, summary, seconds, reply),
-            ToUi::Idle => show_point(ui, None, String::new()),
-            ToUi::Ink(ink) => draw_ink(ui, ink),
-        }
-    }
-}
-
-fn toggle_main(main: HWND) {
-    // SAFETY: our own window; shown above the notification area.
     unsafe {
-        if IsWindowVisible(main).as_bool() {
-            let _ = ShowWindow(main, SW_HIDE);
-            return;
-        }
-        let mut area = RECT::default();
-        let _ = SystemParametersInfoW(
-            SPI_GETWORKAREA,
-            0,
-            Some(&mut area as *mut _ as *mut _),
-            Default::default(),
-        );
-        let mut r = RECT::default();
-        let _ = GetWindowRect(main, &mut r);
-        let (w, h) = (r.right - r.left, r.bottom - r.top);
-        let _ = SetWindowPos(
-            main,
-            Some(HWND_TOPMOST),
-            area.right - w - 12,
-            area.bottom - h - 12,
-            0,
-            0,
-            SWP_NOSIZE,
-        );
-        let _ = ShowWindow(main, SW_SHOW);
-        let _ = SetForegroundWindow(main);
-        let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(item(main, ID_ASK)));
+        let _ = ShowWindow(ui.overlay, SW_HIDE);
     }
 }
 
 fn tray_menu(main: HWND) {
-    // SAFETY: a popup menu of ours, destroyed after use.
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
-        let _ = AppendMenuW(menu, MF_STRING, ID_OPEN, w!("Open Freefall"));
-        let _ = AppendMenuW(menu, MF_STRING, ID_QUIT, w!("Quit"));
+        let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_TALK, w!("Start / Stop Listening"));
+        let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_SETTINGS, w!("Open Settings"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_QUIT, w!("Quit"));
         let mut p = POINT::default();
         let _ = GetCursorPos(&mut p);
         let _ = SetForegroundWindow(main);
         let chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, p.x, p.y, Some(0), main, None).0 as usize;
         let _ = DestroyMenu(menu);
         match chosen {
-            ID_OPEN => toggle_main(main),
-            ID_QUIT => {
+            ID_TRAY_TALK => {
+                with_ui(toggle_talk);
+            }
+            ID_TRAY_SETTINGS => {
+                with_ui(|ui| settings_ui::open_window(&ui.server.url));
+            }
+            ID_TRAY_QUIT => {
                 let _ = DestroyWindow(main);
             }
             _ => {}
@@ -1261,52 +2197,90 @@ extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             with_ui(drain_worker);
             LRESULT(0)
         }
+        WM_UI_ACTION => {
+            with_ui(drain_actions);
+            LRESULT(0)
+        }
+        WM_FAST_EVENT => {
+            with_ui(drain_fast_events);
+            LRESULT(0)
+        }
         WM_TRAY => {
             match lp.0 as u32 {
                 WM_LBUTTONUP => {
-                    with_ui(note_front);
-                    toggle_main(h)
+                    with_ui(|ui| settings_ui::open_window(&ui.server.url));
                 }
                 WM_RBUTTONUP => tray_menu(h),
                 _ => {}
             }
             LRESULT(0)
         }
-        WM_COMMAND => {
-            let (id, code) = ((wp.0 & 0xFFFF) as i32, (wp.0 >> 16) as u32);
-            with_ui(|ui| {
-                on_command(ui, id, code);
-                drain_worker(ui); // what arrived while a message box was up
-            });
-            LRESULT(0)
-        }
         WM_HOTKEY if wp.0 as i32 == HOTKEY_TALK => {
-            with_ui(talk_start);
+            with_ui(toggle_talk);
             LRESULT(0)
         }
         WM_TIMER => {
             match wp.0 {
                 TIMER_TALK => with_ui(talk_poll),
                 TIMER_COUNTDOWN => with_ui(countdown_tick),
+                TIMER_ARROW_HIDE => with_ui(|ui| {
+                    if ui.talking.is_none() && ui.arrow_traj.is_none() {
+                        ui.fsm.settle_idle();
+                        hide_arrow(ui);
+                        sync_server(ui);
+                    }
+                }),
+                TIMER_ARROW_ANIM => with_ui(arrow_anim_tick),
+                TIMER_WAVE => with_ui(|ui| {
+                    if ui.talking.is_some() {
+                        ui.wave_phase += 0.55;
+                        let pos = ui.arrow_pos;
+                        render_arrow_at(ui, (pos.x, pos.y));
+                        sync_server(ui);
+                    } else {
+                        unsafe {
+                            let _ = KillTimer(Some(ui.main), TIMER_WAVE);
+                        }
+                    }
+                }),
+                TIMER_HIGHLIGHT_HIDE => with_ui(|ui| {
+                    unsafe {
+                        let _ = KillTimer(Some(ui.main), TIMER_HIGHLIGHT_HIDE);
+                        let _ = ShowWindow(ui.highlight, SW_HIDE);
+                    }
+                }),
+                TIMER_WATCHDOG => with_ui(|ui| {
+                    let stops = win::monitor::escape_stops();
+                    if stops != ui.escape_stops {
+                        ui.escape_stops = stops;
+                        if ui.fsm.state().is_active() || ui.speech_pending > 0 {
+                            stop_request(ui);
+                        }
+                    }
+                    if let Some(msg) = ui.fsm.check_timeout(Instant::now()) {
+                        fail_request(ui, msg);
+                    } else if ui.fsm.state().is_active() {
+                        sync_server(ui);
+                    } else if ui.settings.voice_enabled && !ui.auto_paused && ui.speech_pending == 0
+                        && Instant::now() >= ui.listen_after
+                    {
+                        match ui.settings.listen_mode.as_str() {
+                            "wake" => start_voice(ui, VoiceTest::Wake, false),
+                            "continuous" => start_voice(ui, VoiceTest::HandsFree, false),
+                            _ => {}
+                        }
+                    }
+                }),
                 _ => None,
             };
             LRESULT(0)
         }
-        WM_CLOSE => {
-            // Closing the window hides it; Quit is in the icon's menu.
-            // SAFETY: our own window.
-            unsafe {
-                let _ = ShowWindow(h, SW_HIDE);
-            }
-            LRESULT(0)
-        }
         WM_DESTROY => {
             with_ui(|ui| {
-                cancel_talk(ui);
+                abort_request(ui);
                 let _ = ui.worker.send(ToWorker::Quit);
                 answer_confirm(ui, false);
             });
-            // SAFETY: removes our icon, ends the loop.
             unsafe {
                 let nid = NOTIFYICONDATAW {
                     cbSize: size_of::<NOTIFYICONDATAW>() as u32,
@@ -1319,7 +2293,16 @@ extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             }
             LRESULT(0)
         }
-        // SAFETY: default handling for everything else.
+        _ => unsafe { DefWindowProcW(h, msg, wp, lp) },
+    }
+}
+
+extern "system" fn arrow_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_LBUTTONUP => {
+            with_ui(toggle_talk);
+            LRESULT(0)
+        }
         _ => unsafe { DefWindowProcW(h, msg, wp, lp) },
     }
 }
@@ -1335,27 +2318,23 @@ extern "system" fn confirm_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             with_ui(|ui| answer_confirm(ui, false));
             LRESULT(0)
         }
-        // SAFETY: default handling.
         _ => unsafe { DefWindowProcW(h, msg, wp, lp) },
     }
 }
 
 extern "system" fn overlay_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg != WM_PAINT {
-        // SAFETY: default handling.
         return unsafe { DefWindowProcW(h, msg, wp, lp) };
     }
     let label = with_ui(|ui| ui.point.as_ref().map(|(_, l)| l.clone()))
         .flatten()
         .unwrap_or_default();
-    // SAFETY: painting our own window between BeginPaint and EndPaint; GDI
-    // objects created here are deleted here.
     unsafe {
         let mut ps = PAINTSTRUCT::default();
         let dc = BeginPaint(h, &mut ps);
         let key = CreateSolidBrush(KEY);
         FillRect(dc, &ps.rcPaint, key);
-        let dot = CreateSolidBrush(COLORREF(0x00F5_8A3B)); // BGR: a Freefall blue
+        let dot = CreateSolidBrush(COLORREF(0x00F5_8A3B));
         let old = SelectObject(dc, dot.into());
         let _ = Ellipse(dc, 4, 4, 24, 24);
         SelectObject(dc, old);
@@ -1372,14 +2351,13 @@ extern "system" fn overlay_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
     LRESULT(0)
 }
 
-/// `app::icon_pixels` as an icon (32-bit with alpha).
 fn freefall_icon(size: i32) -> HICON {
     let px = app::icon_pixels(size as u32);
     let info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
             biWidth: size,
-            biHeight: -size, // top row first
+            biHeight: -size,
             biPlanes: 1,
             biBitCount: 32,
             biCompression: BI_RGB.0,
@@ -1387,8 +2365,6 @@ fn freefall_icon(size: i32) -> HICON {
         },
         ..Default::default()
     };
-    // SAFETY: a DIB of size*size 32-bit pixels filled from `px`; both bitmaps
-    // are copied into the icon and deleted here.
     unsafe {
         let mut bits = std::ptr::null_mut();
         let Ok(color) = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0) else {
@@ -1408,9 +2384,7 @@ fn freefall_icon(size: i32) -> HICON {
     }
 }
 
-/// `[x, y, w, h]` of all monitors together, physical pixels.
 fn virtual_screen() -> [i32; 4] {
-    // SAFETY: plain metrics.
     unsafe {
         [
             GetSystemMetrics(SM_XVIRTUALSCREEN),
@@ -1421,14 +2395,12 @@ fn virtual_screen() -> [i32; 4] {
     }
 }
 
-/// Add Guide ink (shown until `clear`, the next ask or Stop).
 fn draw_ink(ui: &mut Ui, ink: app::Ink) {
     match ink {
         app::Ink::Clear => ui.inks.clear(),
         other => ui.inks.push(other),
     }
     let [x, y, w, h] = virtual_screen();
-    // SAFETY: our own layered window.
     unsafe {
         if ui.inks.is_empty() {
             let _ = ShowWindow(ui.ink, SW_HIDE);
@@ -1441,14 +2413,11 @@ fn draw_ink(ui: &mut Ui, ink: app::Ink) {
 
 extern "system" fn ink_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg != WM_PAINT {
-        // SAFETY: default handling.
         return unsafe { DefWindowProcW(h, msg, wp, lp) };
     }
     let inks = with_ui(|ui| ui.inks.clone()).unwrap_or_default();
     let [ox, oy, _, _] = virtual_screen();
     let p = |q: [f64; 2]| (q[0] as i32 - ox, q[1] as i32 - oy);
-    // SAFETY: painting our own window between BeginPaint and EndPaint; the
-    // pen is created and deleted here, the null brush is a stock object.
     unsafe {
         let mut ps = PAINTSTRUCT::default();
         let dc = BeginPaint(h, &mut ps);
@@ -1467,7 +2436,6 @@ extern "system" fn ink_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
                     let ((x1, y1), (x2, y2)) = (p(from), p(to));
                     let _ = MoveToEx(dc, x1, y1, None);
                     let _ = LineTo(dc, x2, y2);
-                    // The head: two 14 px strokes at 30 degrees from the shaft.
                     let back = ((y1 - y2) as f64).atan2((x1 - x2) as f64);
                     for turn in [-0.52, 0.52] {
                         let a = back + turn;
@@ -1491,8 +2459,41 @@ extern "system" fn ink_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESUL
     LRESULT(0)
 }
 
+fn apply_dark_frame(h: HWND) {
+    unsafe {
+        let dark: i32 = 1;
+        let _ = DwmSetWindowAttribute(
+            h,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark as *const _ as *const _,
+            size_of::<i32>() as u32,
+        );
+        let round = DWMWCP_ROUND.0;
+        let _ = DwmSetWindowAttribute(
+            h,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &round as *const _ as *const _,
+            size_of::<i32>() as u32,
+        );
+        let caption: u32 = 0x0017_110F;
+        let _ = DwmSetWindowAttribute(
+            h,
+            DWMWA_CAPTION_COLOR,
+            &caption as *const _ as *const _,
+            size_of::<u32>() as u32,
+        );
+        // Native Windows 11 Mica backdrop (DWMWA_SYSTEMBACKDROP_TYPE = 38, DWMSBT_MAINWINDOW = 2).
+        let mica: i32 = 2;
+        let _ = DwmSetWindowAttribute(
+            h,
+            windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(38),
+            &mica as *const _ as *const _,
+            size_of::<i32>() as u32,
+        );
+    }
+}
+
 fn register(name: PCWSTR, proc_: WNDPROC, background: HBRUSH) -> Result<(), String> {
-    // SAFETY: a class for this module's windows.
     unsafe {
         let instance = GetModuleHandleW(None).map_err(|e| e.to_string())?;
         let class = WNDCLASSW {
@@ -1510,15 +2511,15 @@ fn register(name: PCWSTR, proc_: WNDPROC, background: HBRUSH) -> Result<(), Stri
     Ok(())
 }
 
-fn window(
+fn create_win(
     ex: WINDOW_EX_STYLE,
     class: PCWSTR,
     title: &str,
     style: WINDOW_STYLE,
     r: [i32; 4],
     owner: Option<HWND>,
+    exclude_from_capture: bool,
 ) -> Result<HWND, String> {
-    // SAFETY: a top-level window of a class registered above.
     let h = unsafe {
         CreateWindowExW(
             ex,
@@ -1536,20 +2537,29 @@ fn window(
         )
     }
     .map_err(|e| e.to_string())?;
-    // Freefall's own windows never reach the model's frames.
-    // SAFETY: our own window.
-    unsafe {
-        let _ = SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE);
+    if exclude_from_capture {
+        unsafe {
+            let _ = SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE);
+        }
     }
     Ok(h)
 }
 
-/// The app: returns the process exit code.
+fn install_panic_log() {
+    std::panic::set_hook(Box::new(|info| {
+        if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
+            let path = PathBuf::from(dir).join("Freefall").join("app-error.log");
+            let _ = path.parent().map(std::fs::create_dir_all);
+            let _ = std::fs::write(&path, format!("{info}\n"));
+        }
+    }));
+}
+
 pub fn run() -> i32 {
+    install_panic_log();
     match run_inner() {
         Ok(()) => 0,
         Err(e) => {
-            // SAFETY: an owner-less message box.
             unsafe { MessageBoxW(None, &wide(&e), w!("Freefall"), MB_ICONERROR) };
             1
         }
@@ -1558,90 +2568,130 @@ pub fn run() -> i32 {
 
 fn run_inner() -> Result<(), String> {
     win::init()?;
-    // Reopening from an app launcher reveals the tray window instead of
-    // starting a second owner/brain and competing for the talk shortcut.
-    // SAFETY: only the existing Freefall window is shown; no input is sent.
     if let Ok(existing) = unsafe { FindWindowW(w!("FreefallMain"), w!("Freefall")) } {
+        // Trigger a quick ping / show message on existing instance if already running.
         unsafe {
-            let _ = ShowWindow(existing, SW_RESTORE);
-            let _ = SetForegroundWindow(existing);
+            let _ = PostMessageW(Some(existing), WM_TRAY, WPARAM(0), LPARAM(WM_LBUTTONUP as isize));
         }
         return Ok(());
     }
     let settings = load_settings();
-    // SAFETY: stock system brush.
-    let face = HBRUSH((COLOR_BTNFACE.0 + 1) as usize as *mut _);
-    register(w!("FreefallMain"), Some(main_proc), face)?;
-    register(w!("FreefallConfirm"), Some(confirm_proc), face)?;
+    register(w!("FreefallMain"), Some(main_proc), HBRUSH::default())?;
+    register(w!("FreefallArrow"), Some(arrow_proc), HBRUSH::default())?;
+    register(w!("FreefallConfirm"), Some(confirm_proc), HBRUSH::default())?;
     register(w!("FreefallCompanion"), Some(overlay_proc), HBRUSH::default())?;
     register(w!("FreefallInk"), Some(ink_proc), HBRUSH::default())?;
-    let main = window(
-        WINDOW_EX_STYLE::default(),
+
+    // Hidden host window: owns the tray icon, global hotkey, and message loop (NO dialog box!).
+    let main = create_win(
+        WS_EX_TOOLWINDOW,
         w!("FreefallMain"),
         "Freefall",
-        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
-        [CW_USEDEFAULT, 0, 492, 522],
+        WS_POPUP,
+        [0, 0, 0, 0],
         None,
+        false,
     )?;
-    let confirm = window(
+
+    // Sleek per-pixel alpha Arrow HUD (no border, no titlebar, no white box!).
+    let arrow = create_win(
+        WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        w!("FreefallArrow"),
+        "",
+        WS_POPUP,
+        [0, 0, 260, 64],
+        None,
+        false, // visible in screenshots too!
+    )?;
+
+    // Click-through layered target highlight overlay (actual grounded window bounds only).
+    let highlight = create_win(
+        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        w!("FreefallArrow"),
+        "",
+        WS_POPUP,
+        [0, 0, 100, 100],
+        None,
+        true,
+    )?;
+
+    let confirm = create_win(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
         w!("FreefallConfirm"),
         "Freefall asks first",
         WS_POPUP | WS_CAPTION | WS_BORDER,
-        [40, 40, 420, 110],
+        [40, 40, 500, 136],
         Some(main),
+        false,
     )?;
-    control(
-        confirm,
-        w!("STATIC"),
-        "",
-        0,
-        Default::default(),
-        [12, 10, 392, 36],
-        ID_STATUS,
-    );
-    control(
-        confirm,
-        w!("BUTTON"),
-        "Cancel",
-        BS_PUSHBUTTON as u32 | WS_TABSTOP.0,
-        Default::default(),
-        [228, 52, 84, 26],
-        ID_CANCEL,
-    );
-    control(
-        confirm,
-        w!("BUTTON"),
-        "Now",
-        BS_PUSHBUTTON as u32 | WS_TABSTOP.0,
-        Default::default(),
-        [318, 52, 84, 26],
-        ID_NOW,
-    );
-    let overlay = window(
+    apply_dark_frame(confirm);
+    unsafe {
+        let _ = CreateWindowExW(
+            Default::default(),
+            w!("STATIC"),
+            w!(""),
+            WS_CHILD | WS_VISIBLE,
+            16,
+            14,
+            460,
+            46,
+            Some(confirm),
+            Some(HMENU(ID_STATUS as usize as *mut _)),
+            None,
+            None,
+        );
+        let _ = CreateWindowExW(
+            Default::default(),
+            w!("BUTTON"),
+            w!("Cancel"),
+            WINDOW_STYLE(BS_PUSHBUTTON as u32) | WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+            280,
+            66,
+            96,
+            32,
+            Some(confirm),
+            Some(HMENU(ID_CANCEL as usize as *mut _)),
+            None,
+            None,
+        );
+        let _ = CreateWindowExW(
+            Default::default(),
+            w!("BUTTON"),
+            w!("Now"),
+            WINDOW_STYLE(BS_PUSHBUTTON as u32) | WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+            386,
+            66,
+            96,
+            32,
+            Some(confirm),
+            Some(HMENU(ID_NOW as usize as *mut _)),
+            None,
+            None,
+        );
+    }
+
+    let overlay = create_win(
         WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
         w!("FreefallCompanion"),
         "",
         WS_POPUP,
         [0, 0, 360, 32],
         None,
+        true,
     )?;
-    // SAFETY: our own layered window; magenta pixels are transparent.
     unsafe { SetLayeredWindowAttributes(overlay, KEY, 0, LWA_COLORKEY) }.map_err(|e| e.to_string())?;
-    let ink = window(
+
+    let ink = create_win(
         WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
         w!("FreefallInk"),
         "",
         WS_POPUP,
         virtual_screen(),
         None,
+        true,
     )?;
-    // SAFETY: as the companion.
     unsafe { SetLayeredWindowAttributes(ink, KEY, 0, LWA_COLORKEY) }.map_err(|e| e.to_string())?;
 
-    // Ctrl+Space, or Ctrl+Shift+Space when another program has it (as on a
-    // Mac with more than one keyboard layout).
-    // SAFETY: a hot key for our own window.
     let talk_keys = unsafe {
         if RegisterHotKey(Some(main), HOTKEY_TALK, MOD_CONTROL | MOD_NOREPEAT, VK_SPACE.0 as u32).is_ok() {
             "Ctrl+Space"
@@ -1655,63 +2705,112 @@ fn run_inner() -> Result<(), String> {
         {
             "Ctrl+Shift+Space"
         } else {
-            "the talk keys (unavailable: another program has them)"
+            "Ctrl+Space"
         }
     };
-    build_main(main, &settings, talk_keys);
-    // SAFETY: our own window; the icons live as long as the process.
-    unsafe {
-        SendMessageW(
-            main,
-            WM_SETICON,
-            Some(WPARAM(ICON_BIG as usize)),
-            Some(LPARAM(freefall_icon(32).0 as isize)),
-        );
-        SendMessageW(
-            main,
-            WM_SETICON,
-            Some(WPARAM(ICON_SMALL as usize)),
-            Some(LPARAM(freefall_icon(16).0 as isize)),
-        );
-    }
 
     let (to_worker, worker_rx) = mpsc::channel();
     let (to_ui, ui_rx) = mpsc::channel::<ToUi>();
+    let (to_action, action_rx) = mpsc::channel::<UiAction>();
+    let (fast_tx, fast_rx) = mpsc::channel::<FastEvent>();
+    let fsm = StateMachine::new();
     let main_raw = main.0 as isize;
     let post = move |m: ToUi| {
         if to_ui.send(m).is_ok() {
-            // SAFETY: posting to our own window (any thread may post).
             unsafe {
                 let _ = PostMessageW(Some(HWND(main_raw as *mut _)), WM_WAKE, WPARAM(0), LPARAM(0));
             }
         }
     };
+    let post_action = move |a: UiAction| {
+        if to_action.send(a).is_ok() {
+            unsafe {
+                let _ = PostMessageW(Some(HWND(main_raw as *mut _)), WM_UI_ACTION, WPARAM(0), LPARAM(0));
+            }
+        }
+    };
+
+    let server = Arc::new(SettingsServer::start(
+        UiSnapshot {
+            status: "Ready".into(),
+            state: fsm.state().as_str().into(),
+            talk_keys: talk_keys.to_string(),
+            talking: false,
+            mic_level: 0.0,
+            settings: settings.clone(),
+            history: Vec::new(),
+            telemetry_json: fsm.telemetry_json(),
+            voice: json!({}),
+            inputs: json!({}),
+        },
+        post_action,
+    )?);
+
     let worker_settings = settings.clone();
     let poster: Arc<dyn Fn(ToUi) + Send + Sync> = Arc::new(post.clone());
-    let (voice_tx, voice_rx) = mpsc::channel();
-    std::thread::spawn(move || speaker(voice_rx));
+    let (voice_tx, voice_rx) = mpsc::sync_channel(4);
+    refresh_inputs(poster.clone());
+    let streaming = super::streaming::StreamWorker::new(super::sherpa::provider(&settings.stt).filter(|_| settings.voice_enabled));
+    let warm_tts = settings.speak && settings.tts_engine != "windows";
+    std::thread::spawn(move || super::speaker::run(voice_rx, warm_tts));
     let worker_thread = std::thread::spawn(move || worker(worker_rx, post, worker_settings));
+    // Warm up the Python brain immediately so the first Ctrl+Space is instant.
+    let _ = to_worker.send(ToWorker::Warmup);
+
     UI.with(|u| {
         *u.borrow_mut() = Some(Ui {
             main,
+            arrow,
+            highlight,
             overlay,
             ink,
             inks: Vec::new(),
             confirm,
             worker: to_worker,
             from_worker: ui_rx,
+            actions: action_rx,
+            fast_rx,
+            fast_tx,
+            server: server.clone(),
             settings,
+            talk_keys: talk_keys.to_string(),
             talking: None,
-            talk_id: 0,
-            task_pending: false,
+            request_cancel: Arc::new(AtomicBool::new(false)),
+            escape_stops: win::monitor::escape_stops(),
+            voice_event: json!({}),
+            streaming,
+            voice_test: VoiceTest::Command,
+            auto_paused: false,
+            listen_after: Instant::now(),
+            speech_pending: 0,
+            voice_pointer: None,
+            active_req: 0,
             front: None,
             voice: voice_tx,
+            speech_cancel: Arc::new(AtomicBool::new(false)),
+            playback: Arc::new(std::sync::Mutex::new(())),
             post: poster,
             pending: None,
             point: None,
+            arrow_text: format!("Ready · {talk_keys}"),
+            arrow_tone: ArrowTone::Idle,
+            arrow_pos: Point2::new(500.0, 500.0),
+            arrow_vel: Point2::new(0.0, 0.0),
+            arrow_traj: None,
+            motion_metrics: VecDeque::new(),
+            wave_phase: 0.0,
+            curve_variant: 0,
+            fsm,
+            last_written_rec: 0,
+            status: "Ready".into(),
+            history: Vec::new(),
         })
     });
-    // SAFETY: our icon on our window; the message loop owns the thread.
+    // Watchdog timer guarantees the UI can never stay stuck in Thinking/Reasoning.
+    unsafe {
+        SetTimer(Some(main), TIMER_WATCHDOG, 250, None);
+    }
+
     unsafe {
         let mut nid = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
@@ -1722,20 +2821,29 @@ fn run_inner() -> Result<(), String> {
             hIcon: freefall_icon(GetSystemMetrics(SM_CXSMICON)),
             ..Default::default()
         };
-        let tip: Vec<u16> = "Freefall".encode_utf16().collect();
-        nid.szTip[..tip.len()].copy_from_slice(&tip);
+        let tip: Vec<u16> = format!("Freefall ({talk_keys})").encode_utf16().collect();
+        let n = tip.len().min(nid.szTip.len() - 1);
+        nid.szTip[..n].copy_from_slice(&tip[..n]);
         let _ = Shell_NotifyIconW(NIM_ADD, &nid);
-        toggle_main(main);
+    }
+
+    // Open the sleek Raycast-inspired Settings window immediately on launch,
+    // AND flash the floating Arrow HUD briefly so you see it's live!
+    settings_ui::open_window(&server.url);
+    with_ui(|ui| {
+        show_arrow(ui, Some(3000));
+    });
+
+    unsafe {
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            if IsDialogMessageW(main, &msg).as_bool() || IsDialogMessageW(confirm, &msg).as_bool() {
+            if IsDialogMessageW(confirm, &msg).as_bool() {
                 continue;
             }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
     }
-    // Quit was sent on WM_DESTROY: wait for the worker to stop the brain it started.
     let _ = worker_thread.join();
     Ok(())
 }
