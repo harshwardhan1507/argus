@@ -208,14 +208,18 @@ fn handle_conn(
     let path = parts.next().unwrap_or("/");
 
     let local_host = stream.local_addr()?.to_string();
-    if !lines.clone().filter_map(|line| line.split_once(':'))
+    if !lines
+        .clone()
+        .filter_map(|line| line.split_once(':'))
         .any(|(key, value)| key.eq_ignore_ascii_case("host") && value.trim() == local_host)
     {
         return respond(stream, "403 Forbidden", "text/plain", b"Invalid request host");
     }
     if method == "POST" {
         let local_origin = format!("http://{local_host}");
-        if lines.clone().filter_map(|line| line.split_once(':'))
+        if lines
+            .clone()
+            .filter_map(|line| line.split_once(':'))
             .any(|(key, value)| key.eq_ignore_ascii_case("origin") && value.trim() != local_origin)
         {
             return respond(stream, "403 Forbidden", "text/plain", b"Invalid request origin");
@@ -244,10 +248,7 @@ fn handle_conn(
             respond(stream, "200 OK", "text/html; charset=utf-8", PAGE_HTML.as_bytes())
         }
         ("GET", "/api/state") => {
-            let json = state
-                .lock()
-                .map(|s| snapshot_json(&s))
-                .unwrap_or_else(|_| "{}".into());
+            let json = state.lock().map(|s| snapshot_json(&s)).unwrap_or_else(|_| "{}".into());
             respond(stream, "200 OK", "application/json; charset=utf-8", json.as_bytes())
         }
         ("GET", "/api/telemetry") => {
@@ -372,9 +373,7 @@ pub fn open_window(url: &str) {
             return;
         }
     }
-    let _ = std::process::Command::new("cmd")
-        .args(["/c", "start", "", url])
-        .spawn();
+    let _ = std::process::Command::new("cmd").args(["/c", "start", "", url]).spawn();
 }
 
 const PAGE_HTML: &str = r##"<!doctype html>

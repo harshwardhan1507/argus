@@ -165,7 +165,9 @@ class _PersistentSession:
         while True:
             raw = await self.proc.stdout.readline()
             if not raw:
-                raise ProviderError("Antigravity exited before initialization. Check that agy is installed and signed in.")
+                raise ProviderError(
+                    "Antigravity exited before initialization. Check that agy is installed and signed in."
+                )
             line = raw.decode("utf-8", errors="replace").strip()
             if not line:
                 continue
@@ -318,7 +320,9 @@ class AgyProvider:
                         payload_text = prompt_text
 
                     assert sess.proc is not None and sess.proc.stdin is not None and sess.proc.stdout is not None
-                    msg_line = json.dumps({"event": "user", "message": {"role": "user", "content": payload_text}}) + "\n"
+                    msg_line = (
+                        json.dumps({"event": "user", "message": {"role": "user", "content": payload_text}}) + "\n"
+                    )
                     sess.proc.stdin.write(msg_line.encode("utf-8"))
                     submitted = asyncio.get_running_loop().time()
                     total_deadline = submitted + _TOTAL_TURN_S
@@ -408,5 +412,7 @@ class AgyProvider:
                         await sess.reset()
         finally:
             shutil.rmtree(turn_dir, ignore_errors=True)
+
+
 def create(model: str, config: Config) -> AgyProvider:
     return AgyProvider(model=model, config=config)

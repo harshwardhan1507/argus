@@ -57,9 +57,7 @@ async def recognize(requested, pcm):
                     raise RuntimeError("Speech transcription timed out") from exc
                 emit("recognition_ready", provider=spec)
                 if not text:
-                    raise RuntimeError(
-                        getattr(engine, "no_match_detail", "") or "Speech recognizer returned no words"
-                    )
+                    raise RuntimeError(getattr(engine, "no_match_detail", "") or "Speech recognizer returned no words")
                 emit("transcript", text=text, stop=is_stop(text))
             return
         except RuntimeError as exc:

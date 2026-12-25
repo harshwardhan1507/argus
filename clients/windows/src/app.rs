@@ -41,10 +41,19 @@ pub enum ToUi {
         reply: Sender<bool>,
     },
     /// Ask before the session shares anything.
-    Consent { text: String, reply: Sender<bool> },
-    Voice { id: u64, event: serde_json::Value },
+    Consent {
+        text: String,
+        reply: Sender<bool>,
+    },
+    Voice {
+        id: u64,
+        event: serde_json::Value,
+    },
     Microphones(serde_json::Value),
-    Request { id: u64, update: RequestUpdate },
+    Request {
+        id: u64,
+        update: RequestUpdate,
+    },
     /// Guide mode ink to draw (global physical pixels), or `Ink::Clear`.
     Ink(Ink),
 }

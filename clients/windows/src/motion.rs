@@ -128,7 +128,17 @@ impl BezierTrajectory {
         hide_after_ms: Option<u32>,
         curve_variant: u64,
     ) -> Self {
-        Self::plan_with_options(from, to, initial_velocity, now, hide_after_ms, curve_variant, 0, 1.0, false)
+        Self::plan_with_options(
+            from,
+            to,
+            initial_velocity,
+            now,
+            hide_after_ms,
+            curve_variant,
+            0,
+            1.0,
+            false,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]

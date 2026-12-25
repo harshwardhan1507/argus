@@ -26,7 +26,8 @@ pub(super) type Reporter<'a> = dyn Fn(Value) + Send + Sync + 'a;
 pub(super) struct Apartment;
 
 pub(super) fn apartment() -> Result<Apartment, String> {
-    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok()
+    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
+        .ok()
         .map_err(|err| format!("Audio COM initialization failed ({err})"))?;
     Ok(Apartment)
 }
@@ -195,7 +196,10 @@ pub(super) fn record(
                 let rms = (sum_sq / (bytes / 2) as f64).sqrt();
                 let was_heard = vad.heard;
                 peak_rms = peak_rms.max(rms);
-                if automatic && (!background || waiting_for_command) && stream.as_ref().is_some_and(|stream| stream.heard_speech()) {
+                if automatic
+                    && (!background || waiting_for_command)
+                    && stream.as_ref().is_some_and(|stream| stream.heard_speech())
+                {
                     vad.recognizer_heard(peak_rms);
                 }
                 endpoint = vad.observe(rms, (bytes / 2) as u32);

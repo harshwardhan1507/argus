@@ -321,7 +321,7 @@ def test_the_build_links_the_c_runtime_in_and_checks_the_client():
     script = (ROOT / "clients/windows/packaging/build-msi.ps1").read_text(encoding="utf-8")
     flags = re.search(r'\$env:RUSTFLAGS = "([^"]*)"', script).group(1)
     assert "-C target-feature=+crt-static" in flags
-    staging = re.search(r'(?ms)^foreach \(\$Exe in ([^)]+)\) \{\n(.*?)^\}', script)
+    staging = re.search(r"(?ms)^foreach \(\$Exe in ([^)]+)\) \{\n(.*?)^\}", script)
     assert staging is not None
     assert set(re.findall(r'"([^"]+)"', staging[1])) == {"freefall-windows.exe", "freefall-app.exe"}
     assert staging.start() < script.index("4/4 MSI")

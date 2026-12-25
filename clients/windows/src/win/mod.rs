@@ -64,5 +64,5 @@ pub fn backends(target: Option<TargetBinding>, background: bool) -> Result<Backe
     })
 }
 mod sherpa;
-mod streaming;
 mod speaker;
+mod streaming;

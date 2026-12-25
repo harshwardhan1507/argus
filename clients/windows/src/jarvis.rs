@@ -154,11 +154,24 @@ pub fn match_fast(text: &str) -> Option<FastAction> {
         "switch window" | "switch windows" | "previous window" => Some(("Switching windows", ActionKind::SwitchWindow)),
         "mute" | "mute volume" | "mute system volume" => Some(("Muting volume", ActionKind::Mute(true))),
         "unmute" | "unmute volume" | "unmute system volume" => Some(("Unmuting volume", ActionKind::Mute(false))),
-        "play or pause media" | "toggle media playback" => Some(("Toggling playback", ActionKind::Media(MediaCommand::PlayPause))),
+        "play or pause media" | "toggle media playback" => {
+            Some(("Toggling playback", ActionKind::Media(MediaCommand::PlayPause)))
+        }
         "next track" | "next song" => Some(("Skipping to the next track", ActionKind::Media(MediaCommand::Next))),
-        "previous track" | "previous song" => Some(("Going to the previous track", ActionKind::Media(MediaCommand::Previous))),
-        _ => lower.strip_prefix("set volume to ").or_else(|| lower.strip_prefix("set system volume to "))
-            .and_then(|value| value.trim_end_matches('%').trim_end_matches(" percent").trim().parse::<u8>().ok())
+        "previous track" | "previous song" => {
+            Some(("Going to the previous track", ActionKind::Media(MediaCommand::Previous)))
+        }
+        _ => lower
+            .strip_prefix("set volume to ")
+            .or_else(|| lower.strip_prefix("set system volume to "))
+            .and_then(|value| {
+                value
+                    .trim_end_matches('%')
+                    .trim_end_matches(" percent")
+                    .trim()
+                    .parse::<u8>()
+                    .ok()
+            })
             .filter(|&percent| percent <= 100)
             .map(|percent| ("Setting volume", ActionKind::SetVolume(percent))),
     };
@@ -173,7 +186,10 @@ pub fn match_fast(text: &str) -> Option<FastAction> {
         });
     }
 
-    if let Some(query) = lower.strip_prefix("search files for ").or_else(|| lower.strip_prefix("find files named ")) {
+    if let Some(query) = lower
+        .strip_prefix("search files for ")
+        .or_else(|| lower.strip_prefix("find files named "))
+    {
         let query = clean[lower.len() - query.len()..].trim();
         if !query.is_empty() {
             return Some(FastAction {
@@ -267,140 +283,168 @@ pub fn match_fast(text: &str) -> Option<FastAction> {
         .or_else(|| lower.strip_suffix(" open karo"))
         .or_else(|| lower.strip_suffix(" chalao"))?
         .trim();
-    let name = name.strip_suffix(" please").unwrap_or(name).trim_end_matches([',', ' ']);
+    let name = name
+        .strip_suffix(" please")
+        .unwrap_or(name)
+        .trim_end_matches([',', ' ']);
     let name = name.strip_suffix(" for me").unwrap_or(name);
 
-    let (subject, kind, target, exes, titles): (
-        &str,
-        ActionKind,
-        &str,
-        Vec<&'static str>,
-        Vec<&'static str>,
-    ) = match name {
-        "chrome" | "google chrome" | "chrome browser" | "browser" => (
-            "Chrome",
-            ActionKind::Launch,
-            "chrome",
-            vec!["chrome"],
-            vec!["chrome"],
-        ),
-        "edge" | "microsoft edge" => ("Edge", ActionKind::Launch, "msedge", vec!["msedge"], vec!["edge"]),
-        "firefox" => ("Firefox", ActionKind::Launch, "firefox", vec!["firefox"], vec!["firefox"]),
-        "youtube" => (
-            "YouTube",
-            ActionKind::OpenUrl,
-            "https://www.youtube.com",
-            vec!["chrome", "msedge", "firefox", "brave"],
-            vec!["youtube"],
-        ),
-        "google" => (
-            "Google",
-            ActionKind::OpenUrl,
-            "https://www.google.com",
-            vec!["chrome", "msedge", "firefox", "brave"],
-            vec!["google"],
-        ),
-        "github" => (
-            "GitHub",
-            ActionKind::OpenUrl,
-            "https://github.com",
-            vec!["chrome", "msedge", "firefox", "brave"],
-            vec!["github"],
-        ),
-        "gmail" | "mail" | "email" => (
-            "Gmail",
-            ActionKind::OpenUrl,
-            "https://mail.google.com",
-            vec!["chrome", "msedge", "firefox", "brave"],
-            vec!["gmail", "mail"],
-        ),
-        "chatgpt" => (
-            "ChatGPT",
-            ActionKind::OpenUrl,
-            "https://chatgpt.com",
-            vec!["chrome", "msedge", "firefox", "brave"],
-            vec!["chatgpt"],
-        ),
-        "reddit" => (
-            "Reddit",
-            ActionKind::OpenUrl,
-            "https://www.reddit.com",
-            vec!["chrome", "msedge", "firefox", "brave"],
-            vec!["reddit"],
-        ),
-        "notepad" | "note pad" => ("Notepad", ActionKind::Launch, "notepad", vec!["notepad"], vec!["notepad"]),
-        "calculator" | "calc" => (
-            "Calculator",
-            ActionKind::Launch,
-            "calc",
-            vec!["calculatorapp", "calc"],
-            vec!["calculator"],
-        ),
-        "explorer" | "file explorer" | "files" | "my computer" => (
-            "Explorer",
-            ActionKind::Launch,
-            "explorer",
-            vec!["explorer"],
-            vec!["file explorer", "home", "desktop"],
-        ),
-        "sound settings" => ("Sound settings", ActionKind::Launch, "ms-settings:sound",
-            vec!["systemsettings"], vec!["settings", "sound"]),
-        "bluetooth settings" => ("Bluetooth settings", ActionKind::Launch, "ms-settings:bluetooth",
-            vec!["systemsettings"], vec!["settings", "bluetooth"]),
-        "settings" | "windows settings" => (
-            "Settings",
-            ActionKind::Launch,
-            "ms-settings:",
-            vec!["systemsettings"],
-            vec!["settings"],
-        ),
-        "terminal" | "windows terminal" => (
-            "Terminal",
-            ActionKind::Launch,
-            "wt",
-            vec!["windowsterminal"],
-            vec!["terminal", "powershell"],
-        ),
-        "cmd" | "command prompt" => (
-            "Command Prompt",
-            ActionKind::Launch,
-            "cmd",
-            vec!["cmd", "windowsterminal"],
-            vec!["command prompt"],
-        ),
-        "powershell" => (
-            "PowerShell",
-            ActionKind::Launch,
-            "powershell",
-            vec!["powershell", "windowsterminal"],
-            vec!["powershell"],
-        ),
-        "task manager" => (
-            "Task Manager",
-            ActionKind::Launch,
-            "taskmgr",
-            vec!["taskmgr"],
-            vec!["task manager"],
-        ),
-        "paint" => ("Paint", ActionKind::Launch, "mspaint", vec!["mspaint"], vec!["paint"]),
-        "spotify" => ("Spotify", ActionKind::Launch, "spotify:", vec!["spotify"], vec!["spotify"]),
-        "vscode" | "vs code" | "code" | "visual studio code" => (
-            "VS Code",
-            ActionKind::Launch,
-            "code",
-            vec!["code"],
-            vec!["visual studio code"],
-        ),
-        "discord" => ("Discord", ActionKind::Launch, "discord:", vec!["discord"], vec!["discord"]),
-        "whatsapp" => (
-            "WhatsApp",
-            ActionKind::Launch,
-            "whatsapp:",
-            vec!["whatsapp"],
-            vec!["whatsapp"],
-        ),
-        _ => return None,
-    };
+    let (subject, kind, target, exes, titles): (&str, ActionKind, &str, Vec<&'static str>, Vec<&'static str>) =
+        match name {
+            "chrome" | "google chrome" | "chrome browser" | "browser" => {
+                ("Chrome", ActionKind::Launch, "chrome", vec!["chrome"], vec!["chrome"])
+            }
+            "edge" | "microsoft edge" => ("Edge", ActionKind::Launch, "msedge", vec!["msedge"], vec!["edge"]),
+            "firefox" => (
+                "Firefox",
+                ActionKind::Launch,
+                "firefox",
+                vec!["firefox"],
+                vec!["firefox"],
+            ),
+            "youtube" => (
+                "YouTube",
+                ActionKind::OpenUrl,
+                "https://www.youtube.com",
+                vec!["chrome", "msedge", "firefox", "brave"],
+                vec!["youtube"],
+            ),
+            "google" => (
+                "Google",
+                ActionKind::OpenUrl,
+                "https://www.google.com",
+                vec!["chrome", "msedge", "firefox", "brave"],
+                vec!["google"],
+            ),
+            "github" => (
+                "GitHub",
+                ActionKind::OpenUrl,
+                "https://github.com",
+                vec!["chrome", "msedge", "firefox", "brave"],
+                vec!["github"],
+            ),
+            "gmail" | "mail" | "email" => (
+                "Gmail",
+                ActionKind::OpenUrl,
+                "https://mail.google.com",
+                vec!["chrome", "msedge", "firefox", "brave"],
+                vec!["gmail", "mail"],
+            ),
+            "chatgpt" => (
+                "ChatGPT",
+                ActionKind::OpenUrl,
+                "https://chatgpt.com",
+                vec!["chrome", "msedge", "firefox", "brave"],
+                vec!["chatgpt"],
+            ),
+            "reddit" => (
+                "Reddit",
+                ActionKind::OpenUrl,
+                "https://www.reddit.com",
+                vec!["chrome", "msedge", "firefox", "brave"],
+                vec!["reddit"],
+            ),
+            "notepad" | "note pad" => (
+                "Notepad",
+                ActionKind::Launch,
+                "notepad",
+                vec!["notepad"],
+                vec!["notepad"],
+            ),
+            "calculator" | "calc" => (
+                "Calculator",
+                ActionKind::Launch,
+                "calc",
+                vec!["calculatorapp", "calc"],
+                vec!["calculator"],
+            ),
+            "explorer" | "file explorer" | "files" | "my computer" => (
+                "Explorer",
+                ActionKind::Launch,
+                "explorer",
+                vec!["explorer"],
+                vec!["file explorer", "home", "desktop"],
+            ),
+            "sound settings" => (
+                "Sound settings",
+                ActionKind::Launch,
+                "ms-settings:sound",
+                vec!["systemsettings"],
+                vec!["settings", "sound"],
+            ),
+            "bluetooth settings" => (
+                "Bluetooth settings",
+                ActionKind::Launch,
+                "ms-settings:bluetooth",
+                vec!["systemsettings"],
+                vec!["settings", "bluetooth"],
+            ),
+            "settings" | "windows settings" => (
+                "Settings",
+                ActionKind::Launch,
+                "ms-settings:",
+                vec!["systemsettings"],
+                vec!["settings"],
+            ),
+            "terminal" | "windows terminal" => (
+                "Terminal",
+                ActionKind::Launch,
+                "wt",
+                vec!["windowsterminal"],
+                vec!["terminal", "powershell"],
+            ),
+            "cmd" | "command prompt" => (
+                "Command Prompt",
+                ActionKind::Launch,
+                "cmd",
+                vec!["cmd", "windowsterminal"],
+                vec!["command prompt"],
+            ),
+            "powershell" => (
+                "PowerShell",
+                ActionKind::Launch,
+                "powershell",
+                vec!["powershell", "windowsterminal"],
+                vec!["powershell"],
+            ),
+            "task manager" => (
+                "Task Manager",
+                ActionKind::Launch,
+                "taskmgr",
+                vec!["taskmgr"],
+                vec!["task manager"],
+            ),
+            "paint" => ("Paint", ActionKind::Launch, "mspaint", vec!["mspaint"], vec!["paint"]),
+            "spotify" => (
+                "Spotify",
+                ActionKind::Launch,
+                "spotify:",
+                vec!["spotify"],
+                vec!["spotify"],
+            ),
+            "vscode" | "vs code" | "code" | "visual studio code" => (
+                "VS Code",
+                ActionKind::Launch,
+                "code",
+                vec!["code"],
+                vec!["visual studio code"],
+            ),
+            "discord" => (
+                "Discord",
+                ActionKind::Launch,
+                "discord:",
+                vec!["discord"],
+                vec!["discord"],
+            ),
+            "whatsapp" => (
+                "WhatsApp",
+                ActionKind::Launch,
+                "whatsapp:",
+                vec!["whatsapp"],
+                vec!["whatsapp"],
+            ),
+            _ => return None,
+        };
 
     Some(FastAction {
         label: format!("Opening {subject}…"),
@@ -418,11 +462,13 @@ pub fn launch(action: &FastAction) -> Result<(), String> {
     use windows::core::{HSTRING, PCWSTR, w};
 
     let target = HSTRING::from(&action.target);
-    let status = unsafe {
-        ShellExecuteW(None, w!("open"), &target, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL)
-    }.0 as isize;
+    let status =
+        unsafe { ShellExecuteW(None, w!("open"), &target, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) }.0 as isize;
     if status <= 32 {
-        return Err(format!("Windows could not open {} (shell error {status})", action.subject));
+        return Err(format!(
+            "Windows could not open {} (shell error {status})",
+            action.subject
+        ));
     }
     Ok(())
 }
@@ -435,10 +481,19 @@ mod tests {
     fn matches_common_jarvis_commands_without_hardcoded_coords() {
         let chrome = match_fast("open chrome").unwrap();
         assert_eq!(chrome.target, "chrome");
-        assert_eq!(match_fast("Can you open Google Chrome for me?").unwrap().target, "chrome");
+        assert_eq!(
+            match_fast("Can you open Google Chrome for me?").unwrap().target,
+            "chrome"
+        );
         assert_eq!(chrome.verify_exes, vec!["chrome"]);
-        assert_eq!(match_fast("Hey Jarvis, open the Chrome browser!").unwrap().target, "chrome");
-        assert_eq!(match_fast("please open youtube").unwrap().target, "https://www.youtube.com");
+        assert_eq!(
+            match_fast("Hey Jarvis, open the Chrome browser!").unwrap().target,
+            "chrome"
+        );
+        assert_eq!(
+            match_fast("please open youtube").unwrap().target,
+            "https://www.youtube.com"
+        );
         assert_eq!(match_fast("launch calculator").unwrap().target, "calc");
         assert_eq!(
             match_fast("search rust lang").unwrap().target,
@@ -448,9 +503,15 @@ mod tests {
         assert_eq!(match_fast("maximize").unwrap().kind, ActionKind::MaximizeActive);
         assert_eq!(match_fast("close this window").unwrap().kind, ActionKind::CloseActive);
         assert_eq!(match_fast("chrome kholo").unwrap().target, "chrome");
-        assert_eq!(match_fast("youtube open karo").unwrap().target, "https://www.youtube.com");
+        assert_eq!(
+            match_fast("youtube open karo").unwrap().target,
+            "https://www.youtube.com"
+        );
         assert_eq!(match_fast("notepad khol do").unwrap().target, "notepad");
-        assert_eq!(match_fast("window chota karo").unwrap().kind, ActionKind::MinimizeActive);
+        assert_eq!(
+            match_fast("window chota karo").unwrap().kind,
+            ActionKind::MinimizeActive
+        );
         assert_eq!(
             match_fast("youtube pe lofi music search karo").unwrap().target,
             "https://www.youtube.com/results?search_query=lofi+music"

@@ -71,7 +71,10 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
         // SAFETY: for HC_ACTION, lparam points to a KBDLLHOOKSTRUCT.
         let k = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
         let event = hooks::keyboard(wparam.0 as u32, k.vkCode, k.dwExtraInfo, now());
-        if k.vkCode == 0x1b && let Some(event) = event && event.tag != EVENT_TAG {
+        if k.vkCode == 0x1b
+            && let Some(event) = event
+            && event.tag != EVENT_TAG
+        {
             ESCAPE.with(|state| {
                 let mut state = state.borrow_mut();
                 if matches!(event.kind, UserEventKind::KeyUp) {

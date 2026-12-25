@@ -43,6 +43,7 @@ def test_empty_sapi_result_passes_same_utterance_to_neural_fallback(monkeypatch,
 
     events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert [event["provider"] for event in events if event["event"] == "recognition_started"] == [
-        "windows-speech:en-US", "whisper:small"
+        "windows-speech:en-US",
+        "whisper:small",
     ]
     assert events[-1] == {"event": "transcript", "text": "Open Notepad", "stop": False}
