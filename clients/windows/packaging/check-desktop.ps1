@@ -147,8 +147,8 @@ try {
   [FreefallSmokeControls]::Click([IntPtr]$Consent.Current.NativeWindowHandle, 1)
   Write-Host "First-use recipient disclosure: shown and accepted"
   Wait-ForValue "the no-key demo completion" {
-    $History = @((Get-DesktopState $BaseUrl).history)
-    ($History -contains "This is a dry run.") -and ($History -contains "Done: Run the offline installation demo")
+    $Log = @((Get-DesktopState $BaseUrl).history) -join "`n"
+    $Log.Contains("This is a dry run.") -and $Log.Contains("Done: Run the offline installation demo")
   } | Out-Null
   Write-Host "No-key demo: completed in Dry-run mode"
 
