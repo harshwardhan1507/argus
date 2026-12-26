@@ -40,6 +40,7 @@ DEFAULT_KEY_ENVS: dict[str, list[str]] = {
     "typesafe": ["TYPESAFE_API_KEY"],
     "dashscope": ["DASHSCOPE_API_KEY"],
     "nvidia": ["NVIDIA_API_KEY"],
+    "groq": ["GROQ_API_KEY"],
     # Bearer key of a dexter-server started with DEXTER_SERVER_KEY (optional).
     "dexter": ["FREEFALL_DEXTER_KEY"],
 }
@@ -55,6 +56,7 @@ DEFAULT_BASE_URLS: dict[str, str] = {
     "lmstudio": "http://localhost:1234/v1",
     "vllm": "http://localhost:8000/v1",
     "nvidia": "https://integrate.api.nvidia.com/v1",
+    "groq": "https://api.groq.com/openai/v1",
     "openai-compatible": "http://localhost:8000/v1",
     # Local Whisper server for speech-to-text (README: Voice that stays on your Mac). Loopback only:
     # audio/stt.py refuses any other host.
@@ -63,6 +65,8 @@ DEFAULT_BASE_URLS: dict[str, str] = {
 
 FREEFALL_ENVS = {
     "FREEFALL_POINTER": "pointer",
+    "FREEFALL_FALLBACK_PROVIDER": "fallback_provider",
+    "FREEFALL_TTFT_TIMEOUT_S": "ttft_timeout_s",
     "FREEFALL_DEXTER_URL": "dexter_url",
     "FREEFALL_POINTER_GUARD_BOX": "pointer_guard_box",
     "FREEFALL_DEXTER_ALLOW_CLEARTEXT": "dexter_allow_cleartext",
@@ -286,6 +290,10 @@ class Config:
     # "none" to turn thinking off on a server that thinks by default. "" =
     # not sent. OpenRouter, DeepSeek and Vercel never send it.
     reasoning_effort: str = ""
+    # Optional cross-provider failover (e.g. "groq:openai/gpt-oss-20b") and
+    # pre-first-token timeout in seconds for primary cloud calls.
+    fallback_provider: str = ""
+    ttft_timeout_s: float = 7.0
 
     # storage
     runs_dir: str = "runs"

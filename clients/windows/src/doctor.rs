@@ -21,6 +21,7 @@ pub const API_KEY_ENVS: &[&str] = &[
     "ANTHROPIC_API_KEY",
     "OPENROUTER_API_KEY",
     "NVIDIA_API_KEY",
+    "GROQ_API_KEY",
 ];
 
 /// Outcome of a single diagnostic check.
@@ -299,6 +300,34 @@ pub fn check_api_keys(env: &dyn Fn(&str) -> Option<String>) -> Check {
     }
 }
 
+/// Verify the local Nemotron 3.5 Streaming 600M STT model pack files exist.
+fn check_nemotron_stt(env: &dyn Fn(&str) -> Option<String>, exists: &dyn Fn(&Path) -> bool) -> Check {
+    let Some(local) = env("LOCALAPPDATA").filter(|v| !v.trim().is_empty()) else {
+        return Check {
+            name: "Nemotron STT",
+            status: Status::Warn,
+            detail: "LOCALAPPDATA is not set".into(),
+        };
+    };
+    let root = PathBuf::from(local.trim());
+    let required = ["encoder.onnx", "decoder.onnx", "joiner.onnx", "tokens.txt"];
+    for brand in ["ARGUS", "Freefall"] {
+        let dir = root.join(brand).join("speech").join("nemotron");
+        if required.iter().all(|f| exists(&dir.join(f))) {
+            return Check {
+                name: "Nemotron STT",
+                status: Status::Ok,
+                detail: format!("installed at {}", dir.display()),
+            };
+        }
+    }
+    Check {
+        name: "Nemotron STT",
+        status: Status::Warn,
+        detail: "missing (expected encoder.onnx, decoder.onnx, joiner.onnx, tokens.txt under speech\\nemotron)".into(),
+    }
+}
+
 fn check_brain_port(addr: SocketAddr, is_listening: &dyn Fn(SocketAddr) -> bool) -> Check {
     if is_listening(addr) {
         Check {
@@ -330,6 +359,7 @@ pub fn run_with(
     let agy_check = check_agy(env, exists);
     let settings_check = check_settings(env, exists);
     let keys_check = check_api_keys(env);
+    let stt_check = check_nemotron_stt(env, exists);
     let port_check = check_brain_port(brain_addr, is_listening);
     Report {
         checks: vec![
@@ -338,6 +368,7 @@ pub fn run_with(
             agy_check,
             settings_check,
             keys_check,
+            stt_check,
             port_check,
         ],
     }
@@ -366,6 +397,26 @@ mod tests {
 
     fn empty_env(_: &str) -> Option<String> {
         None
+    }
+
+    #[test]
+    fn nemotron_stt_check_finds_complete_pack_and_warns_when_incomplete() {
+        let env = |k: &str| (k == "LOCALAPPDATA").then(|| r"C:\Users\Test\AppData\Local".to_string());
+        let complete = |p: &Path| {
+            let s = p.to_string_lossy();
+            s.contains(r"Freefall\speech\nemotron")
+                && ["encoder.onnx", "decoder.onnx", "joiner.onnx", "tokens.txt"]
+                    .iter()
+                    .any(|f| s.ends_with(f))
+        };
+        let ok = check_nemotron_stt(&env, &complete);
+        assert_eq!(ok.status, Status::Ok);
+        assert!(ok.detail.contains("nemotron"));
+
+        let missing = |_: &Path| false;
+        let warn = check_nemotron_stt(&env, &missing);
+        assert_eq!(warn.status, Status::Warn);
+        assert!(warn.detail.contains("missing"));
     }
 
     #[test]
@@ -476,22 +527,37 @@ mod tests {
         assert_eq!(report.checks[3].status, Status::Warn);
         assert_eq!(report.checks[4].status, Status::Warn);
         assert_eq!(report.checks[5].status, Status::Warn);
+        assert_eq!(report.checks[6].status, Status::Warn);
     }
 
     #[test]
     fn run_with_all_healthy_returns_zero() {
         let bundled = PathBuf::from(r"C:\Program Files\ARGUS\brain\python\python.exe");
         let appdata = r"C:\Users\Test\AppData\Roaming";
+        let localappdata = r"C:\Users\Test\AppData\Local";
         let primary_settings = PathBuf::from(appdata).join("ARGUS").join("app.txt");
+        let nemotron_dir = PathBuf::from(localappdata)
+            .join("ARGUS")
+            .join("speech")
+            .join("nemotron");
         let agy_dir = PathBuf::from(r"C:\Tools");
         let agy_path = agy_dir.join(if cfg!(windows) { "agy.exe" } else { "agy" });
         let env = |k: &str| match k {
             "APPDATA" => Some(appdata.to_string()),
+            "LOCALAPPDATA" => Some(localappdata.to_string()),
             "PATH" => Some(agy_dir.display().to_string()),
             "NVIDIA_API_KEY" => Some("nvapi-do-not-print".into()),
             _ => None,
         };
-        let exists = |p: &Path| p == primary_settings || p == agy_path;
+        let exists = |p: &Path| {
+            p == primary_settings
+                || p == agy_path
+                || (p.parent() == Some(nemotron_dir.as_path())
+                    && matches!(
+                        p.file_name().and_then(|n| n.to_str()),
+                        Some("encoder.onnx" | "decoder.onnx" | "joiner.onnx" | "tokens.txt")
+                    ))
+        };
         let report = run_with(
             Path::new(r"C:\Program Files\ARGUS\bin\argus.exe"),
             Some(bundled),
@@ -505,7 +571,7 @@ mod tests {
         assert_eq!(report.exit_code(), 0);
         let text = report.format();
         assert!(!text.contains("nvapi-do-not-print"), "{text}");
-        assert!(text.contains("Summary: OK (6 ok, 0 warn, 0 fail)"), "{text}");
+        assert!(text.contains("Summary: OK (7 ok, 0 warn, 0 fail)"), "{text}");
     }
 
     #[test]

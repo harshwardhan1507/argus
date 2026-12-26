@@ -31,11 +31,18 @@ pub(crate) fn fast_model_spec(value: &str) -> bool {
 }
 
 pub(crate) fn remote<'a>(text: &str, primary: &'a str, fast: &'a str) -> RemoteRoute<'a> {
+    remote_with_images(text, primary, fast, false)
+}
+
+/// Route a remote request, mandatorily keeping any turn with screenshots on
+/// `primary` (e.g. `nvidia:nvidia/nemotron-3.5-super-vl-120b-a12b`) so it
+/// never hits a text-only fast model (e.g. `bolt-e4b`).
+pub(crate) fn remote_with_images<'a>(text: &str, primary: &'a str, fast: &'a str, has_images: bool) -> RemoteRoute<'a> {
     let default = RemoteRoute {
         model: primary,
         fallback: None,
     };
-    if primary == fast || primary.starts_with("fake:") || !fast_model_spec(fast) {
+    if has_images || primary == fast || primary.starts_with("fake:") || !fast_model_spec(fast) {
         return default;
     }
     let text = text.trim();
@@ -124,5 +131,25 @@ mod tests {
             assert!(!fast_model_spec(invalid), "should reject {invalid:?}");
             assert_eq!(remote("What is next?", "agy:default", invalid).model, "agy:default");
         }
+    }
+
+    #[test]
+    fn image_turns_always_route_to_primary_vision_model() {
+        let primary = "nvidia:nvidia/nemotron-3.5-super-vl-120b-a12b";
+        let fast = "nvidia:nvidia/nemotron-3.5-bolt-e4b";
+        assert_eq!(
+            remote_with_images("What is on screen?", primary, fast, true),
+            RemoteRoute {
+                model: primary,
+                fallback: None
+            }
+        );
+        assert_eq!(
+            remote_with_images("What is the capital of France?", primary, fast, false),
+            RemoteRoute {
+                model: fast,
+                fallback: Some(primary)
+            }
+        );
     }
 }

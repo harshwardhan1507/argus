@@ -31,6 +31,7 @@ VENDORS: dict[str, str] = {
     "lmstudio": "openai_compatible",
     "vllm": "openai_compatible",
     "nvidia": "openai_compatible",
+    "groq": "openai_compatible",
     "chatgpt": "chatgpt",
     "codex": "chatgpt",
     "agy": "agy",
@@ -80,4 +81,15 @@ def get_provider(spec: str, config: Config | None = None) -> Provider:
     except ModuleNotFoundError as exc:
         raise ConfigError(f"provider {vendor!r} is not available in this build ({exc.name})") from exc
     extra = {"vendor": vendor} if mod_name == "openai_compatible" else {}
-    return instantiate(module, "Provider", model, config, **extra)
+    primary = instantiate(module, "Provider", model, config, **extra)
+    fb_spec = (getattr(config, "fallback_provider", "") or "").strip()
+    if fb_spec and fb_spec != spec and vendor not in ("fake",):
+        from .fallback import FallbackProvider
+
+        fb_vendor, fb_model = split_spec(fb_spec)
+        if fb_vendor in VENDORS and not spec_problem(fb_spec):
+            fb_mod = importlib.import_module(f"{__name__}.{VENDORS[fb_vendor]}")
+            fb_extra = {"vendor": fb_vendor} if VENDORS[fb_vendor] == "openai_compatible" else {}
+            fallback = instantiate(fb_mod, "Provider", fb_model, config, **fb_extra)
+            return FallbackProvider(primary, fallback, ttft_timeout_s=getattr(config, "ttft_timeout_s", 7.0))
+    return primary
