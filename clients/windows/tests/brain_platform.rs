@@ -91,7 +91,7 @@ fn the_brain_plans_ctrl_for_the_windows_client() {
 fn startup_probe_reports_a_missing_model_key_before_any_task() {
     for (provider, missing) in [("openrouter:test", true), ("fake:demo", false)] {
         let Some((_b, url)) = brain(provider) else { return };
-        let out = Command::new(env!("CARGO_BIN_EXE_freefall-windows"))
+        let out = Command::new(env!("CARGO_BIN_EXE_argus-windows"))
             .args(["--fake", "--brain", &url])
             .output()
             .unwrap();

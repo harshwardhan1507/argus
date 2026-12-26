@@ -381,7 +381,7 @@ const PAGE_HTML: &str = r##"<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Freefall</title>
+<title>ARGUS</title>
 <style>
   :root {
     --bg: #0a0c11;
@@ -510,7 +510,7 @@ const PAGE_HTML: &str = r##"<!doctype html>
     <div class="brand">
       <div class="logo"><svg viewBox="0 0 24 24"><path d="M5 3l14 9-6.5 1.8L9.8 20.5 5 3z"/></svg></div>
       <div>
-        <div class="brand-name">Freefall</div>
+        <div class="brand-name">ARGUS</div>
         <div class="brand-sub">Desktop AI Companion</div>
       </div>
     </div>
@@ -554,7 +554,7 @@ const PAGE_HTML: &str = r##"<!doctype html>
         <div class="row">
           <div class="row-info">
             <div class="row-label">Speak Replies Locally</div>
-            <div class="row-desc">Read Freefall replies aloud with the selected offline speech engine.</div>
+            <div class="row-desc">Read ARGUS replies aloud with the selected offline speech engine.</div>
           </div>
           <label class="switch"><input type="checkbox" id="speak"><span class="slider"></span></label>
         </div>
@@ -580,7 +580,7 @@ const PAGE_HTML: &str = r##"<!doctype html>
         <div class="row">
           <div class="row-info">
             <div class="row-label">Screen &amp; App Control</div>
-            <div class="row-desc">Allow Freefall to observe windows and act on your commands.</div>
+            <div class="row-desc">Allow ARGUS to observe windows and act on your commands.</div>
           </div>
           <label class="switch"><input type="checkbox" id="control_enabled"><span class="slider"></span></label>
         </div>
@@ -633,7 +633,7 @@ const PAGE_HTML: &str = r##"<!doctype html>
       <div class="card">
         <div class="card-title">Capture Scope</div>
         <div class="row">
-          <div class="row-info"><div class="row-label">Private App (Optional)</div><div class="row-desc">Leave empty so Freefall can control everything (e.g. "open chrome" or "chrome kholo").</div></div>
+          <div class="row-info"><div class="row-label">Private App (Optional)</div><div class="row-desc">Leave empty so ARGUS can control everything (e.g. "open chrome" or "chrome kholo").</div></div>
           <input type="text" id="private" placeholder="e.g. notepad">
         </div>
       </div>
@@ -717,7 +717,7 @@ const PAGE_HTML: &str = r##"<!doctype html>
   const meta = {
     permissions: ['Permissions', 'Voice and screen control permissions, all in one place.'],
     appearance: ['Appearance & Motion', 'Customize presets, frosted themes, cursor feel, and accessibility.'],
-    mode: ['Mode & Scope', 'Choose how Freefall interacts with your Windows desktop.'],
+    mode: ['Mode & Scope', 'Choose how ARGUS interacts with your Windows desktop.'],
     brain: ['AI Brain', 'Persistent warm agy CLI session with automatic prompt caching.'],
     voice: ['Voice Diagnostics', 'Check real microphone capture, speech recognition, and execution.'],
     activity: ['Activity & Telemetry', 'Run commands and inspect real latency & cursor convergence.'],
@@ -827,7 +827,7 @@ const PAGE_HTML: &str = r##"<!doctype html>
 
   document.getElementById('talkBtn').onclick = async () => {
     try { await fetch('/api/talk', { method: 'POST' }); setTimeout(poll, 100); }
-    catch { showToast('Freefall engine is not running'); }
+    catch { showToast('ARGUS engine is not running'); }
   };
   document.getElementById('stopBtn').onclick = async () => {
     try { await fetch('/api/stop', { method: 'POST' }); setTimeout(poll, 100); } catch {}

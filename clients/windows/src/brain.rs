@@ -306,9 +306,9 @@ pub fn ensure_with(url: &str, exe: &Path, wait: Duration, launcher: Option<Strin
 
 /// The hint added to "cannot reach the brain" when this client did not
 /// start one (no bundled brain next to it, or a brain that stopped).
-pub const START_HINT: &str = "Start the brain first: run freefall-brain.cmd in another terminal and leave it open, \
-     or start Freefall from the Start menu. If you pass --brain with another port, give the brain the same port \
-     (freefall-brain.cmd --port N).";
+pub const START_HINT: &str = "Start the brain first: run argus-brain.cmd in another terminal and leave it open, \
+     or start ARGUS from the Start menu. If you pass --brain with another port, give the brain the same port \
+     (argus-brain.cmd --port N).";
 
 #[cfg(test)]
 mod tests {

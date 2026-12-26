@@ -1,13 +1,14 @@
-# Freefall for Windows
+# ARGUS for Windows
 
 The Windows client: the shared Rust core (`../core`) plus real Windows
-backends. One binary, `freefall-windows`, talks to the brain over the loopback
-WebSocket like the macOS app does.
+backends. One binary, `argus-windows`, talks to the brain over the loopback
+WebSocket (keeping the internal `freefall-windows` protocol/crate name for
+compatibility with the brain).
 
 ```
-freefall-windows [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
-                 [--mode dry-run|background|guide] [--private APP] [--seconds N]
-freefall-windows --fake ...      # fake backends, any OS: nothing captured or touched
+argus-windows [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
+              [--mode dry-run|background|guide] [--private APP] [--seconds N]
+argus-windows --fake ...      # fake backends, any OS: nothing captured or touched
 ```
 
 Dry-run is the default. Full screen is the default capture scope; `--private
@@ -44,10 +45,9 @@ session:
 $env:CARGO_TARGET_DIR = "C:\ft"
 ```
 
-## The app (`freefall-app`)
+## The app (`argus-app`)
 
-`freefall-app` is the same client with a window, like the macOS app's
-menu-bar popover:
+`argus-app` is the same client with a window:
 
 - **Icon in the notification area.** The app starts in the tray. Click the icon
   to open Settings, or right-click for Quit. Closing Settings leaves the app in the tray.
@@ -65,9 +65,12 @@ menu-bar popover:
   the preferred shortcut) to start. Pause to end the utterance, tap again to submit,
   or hold the shortcut and release it. The desktop transcribes it on the computer.
 - **Model and key.** The model (`vendor:model`, `fake:demo` by default) is
-  saved in `%APPDATA%\Freefall\app.txt`; the key goes to Windows Credential
-  Manager as `Freefall:<ENV NAME>` and is handed only to the brain this app
-  starts, as its environment (never written to a file or sent anywhere).
+  saved in `%APPDATA%\ARGUS\app.txt` (if missing, ARGUS reads
+  `%APPDATA%\Freefall\app.txt` non-destructively as an initial fallback).
+  Keys go to Windows Credential Manager as `ARGUS:<ENV NAME>` and are handed
+  only to the brain this app starts, as its environment (never written to a
+  file or sent anywhere). API keys saved under the legacy `Freefall:<ENV NAME>`
+  prefix are not migrated automatically and must be re-entered in Settings.
 - **The brain.** When nothing answers on `127.0.0.1:8765`, the app starts the
   installed brain (`brain\python\python.exe -I -B -m freefall.cli serve`, next
   to `bin\`), or, from a source checkout, the Python in `FREEFALL_PYTHON`,
@@ -94,9 +97,9 @@ menu-bar popover:
   command. [Live tests and timeout audit](../../docs/windows-voice-diagnostics.md).
 - **Guide ink.** `circle`, `arrow`, `highlight` and `clear` are drawn on a
   click-through layer over all monitors, until `clear`, the next ask or Stop.
-- **Install.** The MSI puts `freefall-app.exe` next to `freefall-windows.exe`
-  in `bin\` and adds it to the Start menu as "Freefall App", next to
-  "Freefall" (the launcher).
+- **Install.** The MSI puts `argus-app.exe` next to `argus-windows.exe`
+  in `bin\` (with `argus.cmd` and `argus-brain.cmd` shims on PATH) and adds
+  Start menu shortcuts "ARGUS App" and "ARGUS" (the launcher).
 
 Freefall's own windows (the window, the confirmation, the companion and the
 ink) are excluded from screen capture (`WDA_EXCLUDEFROMCAPTURE`), so the
@@ -175,14 +178,28 @@ particular apps, Windows versions and display configurations.
 
 ## Packaging
 
-`packaging/build-msi.ps1` builds `Freefall-<version>-x64.msi` (WiX 5, pinned):
-the release client in `bin\` (added to PATH), the python.org Windows
-embeddable Python in `brain\python\` (version and SHA-256 pinned in the
-script), the brain and its dependencies next to it, `freefall-brain.cmd`
-to start it on loopback, and `freefall.cmd`, the Start menu entry. Only
-`bin\` goes on PATH, so `bin\freefall-brain.cmd` runs the brain launcher one
-folder up: `freefall-brain.cmd` (arguments pass through, e.g. `--port 8799`)
-and `freefall-windows` both work by name in a new terminal (public #1105).
+`packaging/build-msi.ps1` builds `ARGUS-<version>-x64.msi` (released as
+`ARGUS-windows-x64.msi`, WiX 5, pinned) with its own ARGUS `UpgradeCode`
+(`{A595E7A6-B68A-423A-B4E9-E76CF119F7EA}`):
+the release client (`argus-windows.exe`) and app (`argus-app.exe`) in `bin\`
+(added to PATH), the python.org Windows embeddable Python in `brain\python\`
+(version and SHA-256 pinned in the script), the brain and its dependencies next
+to it, `argus-brain.cmd` to start it on loopback, and `argus.cmd`, the Start
+menu entry. Only `bin\` goes on PATH, so `bin\argus.cmd` and
+`bin\argus-brain.cmd` run the launchers one folder up: `argus`,
+`argus-brain.cmd` (arguments pass through, e.g. `--port 8799`), and
+`argus-windows` all work by name in a new terminal.
+
+> **Migration from older Freefall-branded builds:** Earlier ARGUS builds
+> reused upstream Freefall's `UpgradeCode`
+> (`{8CE23E8A-4ACA-422D-93C7-FC73103F1D20}`), install folder, and
+> `%APPDATA%\Freefall\app.txt` path, so they cannot be distinguished
+> automatically from an upstream Freefall installation. ARGUS does not
+> auto-uninstall Freefall. Uninstall any older Freefall-branded ARGUS build
+> manually from Apps & Features, then install `ARGUS-windows-x64.msi`. Existing
+> settings in `%APPDATA%\Freefall\app.txt` are left untouched and read as a
+> fallback until `%APPDATA%\ARGUS\app.txt` is saved; API keys under
+> `Freefall:<ENV>` must be re-entered under `ARGUS:<ENV>`.
 
 - **Started by hand.** `freefall-windows` run from a terminal, without
   `--fake`, starts the bundled brain itself when nothing listens at `--brain`
