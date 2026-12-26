@@ -79,6 +79,31 @@ impl<T> FrameSlot<T> {
     }
 }
 
+/// Standard Windows baseline DPI (100% scaling).
+pub const BASE_DPI: u32 = 96;
+
+/// Convert a Windows DPI value (e.g. 96, 120, 144) to its scale factor.
+/// Invalid/zero DPI defaults to `1.0`.
+pub fn dpi_scale(dpi: u32) -> f64 {
+    if dpi == 0 { 1.0 } else { dpi as f64 / BASE_DPI as f64 }
+}
+
+fn sanitize_scale(scale: f64) -> f64 {
+    if scale.is_finite() && scale > 0.0 { scale } else { 1.0 }
+}
+
+/// Convert a logical coordinate or length to physical pixels at `scale`.
+/// Non-positive or non-finite scales default to `1.0`.
+pub fn logical_to_physical(px: f64, scale: f64) -> f64 {
+    px * sanitize_scale(scale)
+}
+
+/// Convert a physical pixel coordinate or length back to logical units at `scale`.
+/// Non-positive or non-finite scales default to `1.0`.
+pub fn physical_to_logical(px: f64, scale: f64) -> f64 {
+    px / sanitize_scale(scale)
+}
+
 /// Limit the longer edge before encoding. A second resize by the model
 /// can put its pixel coordinates in a different space than the sent frame
 /// (and the brain refuses frames over 16 MP).
@@ -810,5 +835,180 @@ mod tests {
         // Unmasked target window pixels stay visible.
         assert_eq!(rgb(1, 1), vec![200, 100, 50]);
         assert_eq!(rgb(4, 4), vec![200, 100, 50]);
+    }
+
+    /// Map a physical target point into sent-frame pixel coordinates and back
+    /// through `Mapping::to_global`, returning the round-tripped global point.
+    fn round_trip_click(region: [f64; 4], out: &Bgra, target: (f64, f64)) -> (f64, f64) {
+        let fx = (((target.0 - region[0]) * out.width as f64) / region[2])
+            .floor()
+            .clamp(0.0, (out.width - 1) as f64) as i64;
+        let fy = (((target.1 - region[1]) * out.height as f64) / region[3])
+            .floor()
+            .clamp(0.0, (out.height - 1) as f64) as i64;
+        click(region, out, fx, fy)
+    }
+
+    #[test]
+    fn dpi_scale_and_conversion_helpers_handle_standard_and_invalid_values() {
+        assert_eq!(dpi_scale(0), 1.0);
+        assert_eq!(dpi_scale(96), 1.0);
+        assert_eq!(dpi_scale(120), 1.25);
+        assert_eq!(dpi_scale(144), 1.5);
+        assert_eq!(dpi_scale(192), 2.0);
+
+        assert_eq!(logical_to_physical(1920.0, dpi_scale(96)), 1920.0);
+        assert_eq!(logical_to_physical(1080.0, dpi_scale(96)), 1080.0);
+        assert_eq!(logical_to_physical(1920.0, dpi_scale(120)), 2400.0);
+        assert_eq!(logical_to_physical(1080.0, dpi_scale(120)), 1350.0);
+        assert_eq!(logical_to_physical(1920.0, dpi_scale(144)), 2880.0);
+        assert_eq!(logical_to_physical(1080.0, dpi_scale(144)), 1620.0);
+
+        assert_eq!(physical_to_logical(2400.0, 1.25), 1920.0);
+        assert_eq!(physical_to_logical(1620.0, 1.5), 1080.0);
+
+        for bad in [0.0, -1.0, -1.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(logical_to_physical(500.0, bad), 500.0, "scale {bad}");
+            assert_eq!(physical_to_logical(500.0, bad), 500.0, "scale {bad}");
+        }
+    }
+
+    #[test]
+    fn multi_dpi_crop_fit_and_mapping_round_trip() {
+        for (dpi, expected_w, expected_h) in [(96u32, 1920u32, 1080u32), (120, 2400, 1350), (144, 2880, 1620)] {
+            let scale = dpi_scale(dpi);
+            let w = logical_to_physical(1920.0, scale).round() as u32;
+            let h = logical_to_physical(1080.0, scale).round() as u32;
+            assert_eq!((w, h), (expected_w, expected_h), "dpi {dpi}");
+
+            let mut monitor = solid(w, h, [10, 20, 30]);
+            // Stamp an interior marker at 25%, 75% of the physical monitor.
+            let mx = (w / 4) as usize;
+            let my = (h * 3 / 4) as usize;
+            let mi = (my * w as usize + mx) * 4;
+            monitor.data[mi..mi + 3].copy_from_slice(&[255, 0, 128]);
+
+            let region = [0.0, 0.0, w as f64, h as f64];
+            let cropped = crop(&monitor, [0.0, 0.0], region).unwrap();
+            assert_eq!((cropped.width, cropped.height), (w, h), "dpi {dpi}");
+            assert_eq!(&cropped.px(mx as u32, my as u32)[..3], &[255, 0, 128], "dpi {dpi}");
+
+            let out = fit(cropped, MAX_EDGE);
+            assert_eq!((out.width, out.height), (1920, 1080), "dpi {dpi}");
+
+            for target in [
+                (0.5, 0.5),
+                (mx as f64 + 0.5, my as f64 + 0.5),
+                (w as f64 / 2.0, h as f64 / 2.0),
+                (w as f64 - 1.5, h as f64 - 1.5),
+            ] {
+                let (gx, gy) = round_trip_click(region, &out, target);
+                assert!(
+                    (gx - target.0).abs() <= 1.5 && (gy - target.1).abs() <= 1.5,
+                    "dpi {dpi} target {target:?} -> ({gx}, {gy})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_dpi_dual_monitor_crop_and_mapping() {
+        // Layout A: left monitor 100% at x=0, right monitor 150% at x=1920.
+        let left_origin = [0.0, 0.0];
+        let right_origin = [1920.0, 0.0];
+        let right_region = [1920.0, 0.0, 2880.0, 1620.0];
+
+        let mut left = solid(1920, 1080, [1, 2, 3]);
+        let l_idx = (200 * 1920 + 300) * 4;
+        left.data[l_idx..l_idx + 3].copy_from_slice(&[11, 22, 33]);
+
+        let mut right = solid(2880, 1620, [4, 5, 6]);
+        let r_idx = (600 * 2880 + 900) * 4; // global (2820, 600)
+        right.data[r_idx..r_idx + 3].copy_from_slice(&[44, 55, 66]);
+
+        let sub_left = [100.0, 100.0, 800.0, 600.0];
+        let c_left = crop(&left, left_origin, sub_left).unwrap();
+        assert_eq!((c_left.width, c_left.height), (800, 600));
+        assert_eq!(&c_left.px(200, 100)[..3], &[11, 22, 33]);
+        let (gx, gy) = round_trip_click(sub_left, &c_left, (300.5, 200.5));
+        assert_eq!((gx, gy), (300.5, 200.5));
+
+        let sub_right = [2400.0, 300.0, 1200.0, 900.0];
+        let c_right = crop(&right, right_origin, sub_right).unwrap();
+        assert_eq!((c_right.width, c_right.height), (1200, 900));
+        assert_eq!(&c_right.px(420, 300)[..3], &[44, 55, 66]);
+        let f_right = fit(c_right, MAX_EDGE);
+        assert_eq!((f_right.width, f_right.height), (1200, 900));
+        let (gx, gy) = round_trip_click(sub_right, &f_right, (2820.5, 600.5));
+        assert!((gx - 2820.5).abs() <= 1.0 && (gy - 600.5).abs() <= 1.0);
+
+        let full_right = fit(crop(&right, right_origin, right_region).unwrap(), MAX_EDGE);
+        assert_eq!((full_right.width, full_right.height), (1920, 1080));
+        for target in [(1921.0, 1.0), (2820.5, 600.5), (4798.5, 1618.5)] {
+            let (gx, gy) = round_trip_click(right_region, &full_right, target);
+            assert!(
+                (gx - target.0).abs() <= 1.5 && (gy - target.1).abs() <= 1.5,
+                "right target {target:?} -> ({gx}, {gy})"
+            );
+        }
+
+        // Layout B: negative secondary origin (-1920, 0) at 100%, primary at (0, 0) at 150%.
+        let neg_origin = [-1920.0, 0.0];
+        let neg_region = [-1920.0, 0.0, 1920.0, 1080.0];
+        let mut neg = solid(1920, 1080, [7, 8, 9]);
+        let n_idx = (540 * 1920 + 960) * 4; // global (-960, 540)
+        neg.data[n_idx..n_idx + 3].copy_from_slice(&[77, 88, 99]);
+
+        let c_neg = crop(&neg, neg_origin, neg_region).unwrap();
+        assert_eq!(&c_neg.px(960, 540)[..3], &[77, 88, 99]);
+        let (gx, gy) = round_trip_click(neg_region, &c_neg, (-960.5, 540.5));
+        assert_eq!((gx, gy), (-960.5, 540.5));
+
+        // Crop near the seam on both sides.
+        let seam_neg = crop(&neg, neg_origin, [-10.0, 0.0, 10.0, 10.0]).unwrap();
+        assert_eq!((seam_neg.width, seam_neg.height), (10, 10));
+        assert_eq!(
+            round_trip_click([-10.0, 0.0, 10.0, 10.0], &seam_neg, (-1.5, 5.5)),
+            (-1.5, 5.5)
+        );
+    }
+
+    #[test]
+    fn mixed_dpi_composite_and_mapping_round_trip() {
+        // Spanning region covering 100% left [-1920, 0) and 150% right [0, 2880).
+        let region = [-1920.0, 0.0, 4800.0, 1620.0];
+        let win_left = solid(400, 300, [10, 200, 30]);
+        let win_right = solid(600, 450, [200, 30, 10]);
+
+        let layers = [
+            Layer {
+                image: &win_left,
+                origin: [-1500.0, 200.0],
+                keep: [-1500.0, 200.0, 400.0, 300.0],
+            },
+            Layer {
+                image: &win_right,
+                origin: [1200.0, 500.0],
+                keep: [1200.0, 500.0, 600.0, 450.0],
+            },
+        ];
+
+        let comp = composite(region, &layers);
+        assert_eq!((comp.width, comp.height), (4800, 1620));
+        // Outside windows is black; inside each window keeps its exact BGR.
+        assert_eq!(&comp.px(0, 0)[..3], &[0, 0, 0]);
+        assert_eq!(&comp.px(420, 200)[..3], &[10, 200, 30]); // local x = -1500 - (-1920) = 420
+        assert_eq!(&comp.px(3120, 500)[..3], &[200, 30, 10]); // local x = 1200 - (-1920) = 3120
+
+        let out = fit(comp, MAX_EDGE);
+        assert_eq!((out.width, out.height), (1920, 648));
+        // Each frame pixel covers 2.5 x 2.5 physical px, so center error <= 1.25 px.
+        for target in [(-1300.0, 350.0), (1500.0, 725.0), (2879.0, 1619.0), (-1919.0, 1.0)] {
+            let (gx, gy) = round_trip_click(region, &out, target);
+            assert!(
+                (gx - target.0).abs() <= 2.0 && (gy - target.1).abs() <= 2.0,
+                "composite target {target:?} -> ({gx}, {gy})"
+            );
+        }
     }
 }

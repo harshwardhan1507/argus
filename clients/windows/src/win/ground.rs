@@ -90,7 +90,10 @@ pub fn locate_taskbar_button(keywords: &[&str]) -> Option<GroundedTarget> {
         let count = buttons.Length().ok()?;
         for i in 0..count.min(80) {
             let Ok(el) = buttons.GetElement(i) else { continue };
-            let name = el.CurrentName().map(|s| s.to_string()).unwrap_or_default();
+            let name = el
+                .CurrentName()
+                .map(|s| String::from_utf16_lossy(&s))
+                .unwrap_or_default();
             let low = name.to_lowercase();
             if keywords.iter().any(|k| low.contains(k)) {
                 let r = el.CurrentBoundingRectangle().ok()?;

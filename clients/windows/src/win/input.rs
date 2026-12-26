@@ -369,13 +369,13 @@ fn read_text_pattern(tp: &IUIAutomationTextPattern) -> Option<(String, Option<St
     // SAFETY: read-only UIA TextPattern queries on a verified non-password element.
     unsafe {
         let doc = tp.DocumentRange().ok()?;
-        let doc_text = doc.GetText(cap).ok()?.to_string();
+        let doc_text = String::from_utf16_lossy(&doc.GetText(cap).ok()?);
         if doc_text.encode_utf16().count() > background::MAX_READBACK_CHARS {
             return None;
         }
         let selection = match tp.GetSelection() {
             Ok(arr) if arr.Length().ok() == Some(1) => {
-                let sel = arr.GetElement(0).ok()?.GetText(cap).ok()?.to_string();
+                let sel = String::from_utf16_lossy(&arr.GetElement(0).ok()?.GetText(cap).ok()?);
                 if sel.encode_utf16().count() > background::MAX_READBACK_CHARS {
                     return None;
                 }
@@ -393,7 +393,7 @@ fn read_value_pattern(el: &IUIAutomationElement) -> Option<String> {
         let vp = el
             .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
             .ok()?;
-        let val = vp.CurrentValue().ok()?.to_string();
+        let val = String::from_utf16_lossy(&vp.CurrentValue().ok()?);
         (val.encode_utf16().count() <= background::MAX_READBACK_CHARS).then_some(val)
     }
 }

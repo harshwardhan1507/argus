@@ -122,15 +122,24 @@ impl WinAx {
             let mut out = UiaElement {
                 handle: self.store.len(),
                 control_type,
-                name: e.CachedName().map(|s| s.to_string()).unwrap_or_default(),
-                automation_id: e.CachedAutomationId().map(|s| s.to_string()).unwrap_or_default(),
-                help_text: e.CachedHelpText().map(|s| s.to_string()).unwrap_or_default(),
+                name: e.CachedName().map(|s| String::from_utf16_lossy(&s)).unwrap_or_default(),
+                automation_id: e
+                    .CachedAutomationId()
+                    .map(|s| String::from_utf16_lossy(&s))
+                    .unwrap_or_default(),
+                help_text: e
+                    .CachedHelpText()
+                    .map(|s| String::from_utf16_lossy(&s))
+                    .unwrap_or_default(),
                 is_enabled: e.CachedIsEnabled().map(|b| b.as_bool()).unwrap_or(false),
                 is_password,
                 has_keyboard_focus: e.CachedHasKeyboardFocus().map(|b| b.as_bool()).unwrap_or(false),
                 native_window: e.CachedNativeWindowHandle().map(|h| h.0 as isize).unwrap_or(0),
                 process_id: e.CachedProcessId().unwrap_or(0) as u32,
-                class_name: e.CachedClassName().map(|s| s.to_string()).unwrap_or_default(),
+                class_name: e
+                    .CachedClassName()
+                    .map(|s| String::from_utf16_lossy(&s))
+                    .unwrap_or_default(),
                 is_dialog: cached_bool(e, property::IS_DIALOG),
                 is_modal: cached_bool(e, property::WINDOW_IS_MODAL),
                 // Screen rect for now; mapped to frame pixels by `tree`.
@@ -147,7 +156,7 @@ impl WinAx {
                 && let Ok(p) = e.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
                 && let Ok(v) = p.CurrentValue()
             {
-                out.value = Some(uia::clip_value(&v.to_string()));
+                out.value = Some(uia::clip_value(&String::from_utf16_lossy(&v)));
             }
             if depth < MAX_DEPTH
                 && self.store.len() < MAX_NODES
@@ -268,7 +277,8 @@ impl Accessibility for WinAx {
                 {
                     return Err("bad_command: the field is read-only".into());
                 }
-                p.and_then(|p| p.CurrentValue().ok()).map(|v| v.to_string())
+                p.and_then(|p| p.CurrentValue().ok())
+                    .map(|v| String::from_utf16_lossy(&v))
             }
         } else {
             None

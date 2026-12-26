@@ -3231,9 +3231,9 @@ fn run_inner() -> Result<(), String> {
         false,
     )?;
 
-    // Sleek per-pixel alpha Arrow HUD (no border, no titlebar, no white box!).
+    // Sleek per-pixel alpha Arrow HUD (no border, no titlebar, click-through!).
     let arrow = create_win(
-        WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
         w!("FreefallArrow"),
         "",
         WS_POPUP,
@@ -3433,7 +3433,13 @@ fn run_inner() -> Result<(), String> {
             point: None,
             arrow_text: format!("Ready · {talk_keys}"),
             arrow_tone: ArrowTone::Idle,
-            arrow_pos: Point2::new(500.0, 500.0),
+            arrow_pos: {
+                let mut cur = POINT::default();
+                unsafe {
+                    let _ = GetCursorPos(&mut cur);
+                }
+                Point2::new(cur.x as f64, cur.y as f64)
+            },
             arrow_vel: Point2::new(0.0, 0.0),
             arrow_traj: None,
             motion_metrics: VecDeque::new(),

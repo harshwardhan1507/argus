@@ -282,9 +282,13 @@ pub fn window_ack_point(bounds: [i32; 4]) -> Point2 {
     let [l, t, r, b] = bounds;
     let w = (r - l).max(1) as f64;
     let h = (b - t).max(1) as f64;
-    let x = l as f64 + (w * 0.14).clamp(48.0, 220.0);
-    let y = t as f64 + (h * 0.08).clamp(26.0, 64.0);
-    Point2::new(x, y)
+    let min_x = l as f64;
+    let max_x = (r as f64).max(min_x);
+    let min_y = t as f64;
+    let max_y = (b as f64).max(min_y);
+    let ox = (w * 0.14).clamp(48.0, 220.0).min(w * 0.5);
+    let oy = (h * 0.08).clamp(26.0, 64.0).min(h * 0.5);
+    Point2::new((min_x + ox).clamp(min_x, max_x), (min_y + oy).clamp(min_y, max_y))
 }
 
 #[cfg(test)]
@@ -293,9 +297,13 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn lands_exactly_on_target_for_any_direction() {
+    fn lands_exactly_on_target_for_short_and_long_hops() {
         let now = Instant::now();
         for (i, (from, to)) in [
+            // Short hops
+            (Point2::new(300.0, 300.0), Point2::new(305.0, 302.0)),
+            (Point2::new(500.0, 500.0), Point2::new(480.0, 530.0)),
+            // Long hops in all quadrants
             (Point2::new(100.0, 100.0), Point2::new(1800.0, 900.0)),
             (Point2::new(1800.0, 1400.0), Point2::new(200.0, 120.0)),
             (Point2::new(800.0, 200.0), Point2::new(800.0, 1200.0)),
@@ -308,9 +316,10 @@ mod tests {
             let (p_start, _, done_start) = traj.sample(now);
             assert!(!done_start);
             assert!(p_start.dist(from) < 0.01);
-            let (p_end, _, done_end) = traj.sample(now + Duration::from_secs(2));
+            let (p_end, v_end, done_end) = traj.sample(now + Duration::from_secs(2));
             assert!(done_end);
             assert_eq!(p_end, to, "must converge precisely to target hotspot");
+            assert_eq!(v_end, Point2::new(0.0, 0.0));
         }
     }
 
@@ -335,6 +344,44 @@ mod tests {
     }
 
     #[test]
+    fn window_ack_point_stays_inside_scaled_dpi_and_compact_rects() {
+        // 100%, 125%, and 150% DPI scaled window rects.
+        let base = [160.0, 90.0, 1440.0, 990.0];
+        for scale in [1.0_f64, 1.25, 1.5] {
+            let bounds = [
+                (base[0] * scale).round() as i32,
+                (base[1] * scale).round() as i32,
+                (base[2] * scale).round() as i32,
+                (base[3] * scale).round() as i32,
+            ];
+            let p = window_ack_point(bounds);
+            assert!(
+                p.x >= bounds[0] as f64 && p.x <= bounds[2] as f64,
+                "scale={scale} x={} outside [{}, {}]",
+                p.x,
+                bounds[0],
+                bounds[2]
+            );
+            assert!(
+                p.y >= bounds[1] as f64 && p.y <= bounds[3] as f64,
+                "scale={scale} y={} outside [{}, {}]",
+                p.y,
+                bounds[1],
+                bounds[3]
+            );
+            // Anchored in the upper-left quadrant rather than biased downward.
+            let mid_y = (bounds[1] + bounds[3]) as f64 * 0.5;
+            assert!(p.y < mid_y, "scale={scale} ack point should stay in upper half");
+        }
+
+        // Compact taskbar-button-sized rect must stay strictly inside bounds.
+        let compact = [500, 1032, 548, 1072];
+        let p = window_ack_point(compact);
+        assert!(p.x >= compact[0] as f64 && p.x <= compact[2] as f64);
+        assert!(p.y >= compact[1] as f64 && p.y <= compact[3] as f64);
+    }
+
+    #[test]
     fn reduced_motion_converges_immediately_and_metrics_report_zero_error() {
         let t0 = Instant::now();
         let mut traj = BezierTrajectory::plan_with_options(
@@ -348,8 +395,10 @@ mod tests {
             1.0,
             true,
         );
+        assert_eq!(traj.planned_ms(), 1);
         let (pos, _, done) = traj.sample_mut(t0 + Duration::from_millis(5));
         assert!(done);
+        assert_eq!(pos, Point2::new(1200.0, 800.0));
         let m = traj.metrics(t0 + Duration::from_millis(5), pos, false);
         assert_eq!(m.req_id, 42);
         assert_eq!(m.error_px, 0.0);
