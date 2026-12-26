@@ -7,8 +7,11 @@
 **Legacy Backup Fork:** `harshwardhan1507/freefall` (`D:\Programming\Freefall-Windows`, Draft PR `#1310` — kept untouched as backup)  
 **Target Hardware:** Intel Core i5 / Core Ultra 5, Intel Arc integrated graphics (iGPU), 16 GB RAM  
 **Timeline:** 1-Month (4-Week) Sprint  
-**Status:** **Phase 1 & standalone repo transfer complete. Phases 2–8 are planned.** Each phase requires explicit user approval before implementation begins.  
-**Last Updated:** December 25, 2026  
+**Status:** **Phase 1 complete. Phase 2 passed the installed Windows smoke test and awaits merge. Phases 3–8 are planned.** Each phase requires explicit user approval before implementation begins.
+
+**Last Updated:** December 26, 2026
+
+See the [Windows progress log](windows-progress.md) for merge dates, PRs, and verification results.
 
 > **Canonical Specification Notice:** This document is the single source of truth for A.R.G.U.S.'s planned feature scope, architecture, guardrails, and phase roadmap. Symbol names are used instead of brittle line numbers so references remain valid across git branches and upstream merges. For the visual Obsidian-linked knowledge vault, open [`docs/argus-vault/`](argus-vault/00%20-%20Home%20(MOC).md).
 
@@ -190,8 +193,8 @@ Use a monotonic Rust clock and a request ID. Markers: **T0** last voiced input s
 | Phase | Target Week | Scope & Exit Criteria | Status |
 | :--- | :--- | :--- | :--- |
 | **Phase 0** | Pre-sprint | Read-only repository, voice, UI, CI, and latency audit | **Complete** |
-| **Phase 1** | Week 1 | Upstream `v0.3.1` (`3d37d8b`) merge onto `67ae321`, safety fixes preserved, clean transfer to standalone `harshwardhan1507/argus` (`main`) with updated CI triggers | **Complete** *(awaiting user OK to start Phase 2)* |
-| **Phase 2** | Week 1 | Allowlist scrub of `telemetry.jsonl`, diagnose & fix packaged `fake:demo` timeout root cause, repair `check-desktop.ps1`, unify `< 200 ms` local Stop (`stop_request` + `Client::run_queue`), quiet startup (no Edge popup; `Ctrl+Shift+Space` active immediately) | Planned |
+| **Phase 1** | Week 1 | Upstream `v0.3.1` (`3d37d8b`) merge onto `67ae321`, safety fixes preserved, clean transfer to standalone `harshwardhan1507/argus` (`main`) with updated CI triggers | **Complete** |
+| **Phase 2** | Week 1 | Allowlist scrub of `telemetry.jsonl`, diagnose & fix packaged `fake:demo` timeout root cause, repair `check-desktop.ps1`, unify `< 200 ms` local Stop (`stop_request` + `Client::run_queue`), quiet startup (no Edge popup; `Ctrl+Shift+Space` active immediately) | [Smoke repair merged](https://github.com/harshwardhan1507/argus/pull/4). [Remaining work in draft PR #8](https://github.com/harshwardhan1507/argus/pull/8) |
 | **Phase 3** | Week 2 | 3-Tier Auto-Router: Tier 1 `jarvis.rs` (dynamic app/file launcher unified with `Client::open`, math, media keys, screenshots), Tier 2 NVIDIA NIM / Gemini Live streaming WASAPI audio (`Client::pump` binary audio), Tier 3 `agy` CLI (`--effort low`, `--json-schema`, `--print-timeout`, 3-min warm keep-alive), `--doctor`, `"2 + 2"` & `"Write 1, 2, 3 in Notepad"` gates | Planned |
 | **Phase 4** | Week 2 | Fix Background targeting (`resolve_target` / `no_target_app`), newest-frame-only capture with frame-age telemetry & vault-masking tests, local-first numbered UIA controls (`win/ax.rs`) | Planned |
 | **Phase 5** | Week 2 | Remove corner sweep fallback, click-through (`WS_EX_TRANSPARENT`) spring cursor decoupled from `< 50 ms` execution, numbered control badges, 100%/125%/150% mixed-DPI verification | Planned |
@@ -203,5 +206,7 @@ Use a monotonic Rust clock and a request ID. Markers: **T0** last voiced input s
 
 ## 9. Windows Workflow Coverage
 
-* [ci.yml](../.github/workflows/ci.yml) triggers on `push` to `main`, `pull_request`, and `workflow_dispatch`. Covers Python, Rust, desktop fixtures, security scans, and MSI install/uninstall (without `-CheckDesktop`).
-* [windows-desktop-build.yml](../.github/workflows/windows-desktop-build.yml) lives on `main` and triggers on `push` to `main` and `phase*/**`, `pull_request`, and `workflow_dispatch`. Runs native desktop build/tests and the packaged MSI `-CheckDesktop` smoke test.
+* [CI](../.github/workflows/ci.yml) runs fast lint on code PRs and full Windows Python and Rust suites on `main` and on demand.
+* [Schema validation](../.github/workflows/schema.yml) runs for protocol or schema-test changes and on demand.
+* [Windows desktop build](../.github/workflows/windows-desktop-build.yml) builds the MSI and runs its installed-app smoke test on demand.
+* [Security](../.github/workflows/security.yml) and [CodeQL](../.github/workflows/codeql.yml) run weekly and on demand.
