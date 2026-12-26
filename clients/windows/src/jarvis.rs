@@ -52,6 +52,10 @@ fn strip_prefix_polite(input: &str) -> String {
     loop {
         let lower = s.to_lowercase();
         let matched = [
+            "hey argus,",
+            "hey argus",
+            "argus,",
+            "argus",
             "hey jarvis,",
             "hey jarvis",
             "jarvis,",
@@ -75,6 +79,105 @@ fn strip_prefix_polite(input: &str) -> String {
     s.trim_end_matches(['.', '!', '?']).trim().to_string()
 }
 
+/// Evaluate a bounded, explicit decimal arithmetic expression entirely locally.
+pub fn calculate(input: &str) -> Option<String> {
+    let clean = strip_prefix_polite(input).to_ascii_lowercase();
+    let expression = clean
+        .strip_prefix("what is ")
+        .or_else(|| clean.strip_prefix("calculate "))
+        .or_else(|| clean.strip_prefix("compute "))
+        .unwrap_or(&clean);
+    if expression.len() > 128 {
+        return None;
+    }
+    let expression = expression
+        .replace(" plus ", "+")
+        .replace(" minus ", "-")
+        .replace(" times ", "*")
+        .replace(" divided by ", "/")
+        .replace('×', "*")
+        .replace('÷', "/");
+    let mut parser = Arithmetic {
+        rest: expression.as_str(),
+        operation: false,
+    };
+    let value = parser.sum()?;
+    if !parser.operation || !parser.rest.trim().is_empty() || !value.is_finite() {
+        return None;
+    }
+    // Keep the precision of a decimal expression without exposing stray binary digits.
+    let rounded: f64 = format!("{value:.14e}").parse().ok()?;
+    rounded
+        .is_finite()
+        .then(|| format!("{}", if rounded == 0.0 { 0.0 } else { rounded }))
+}
+
+struct Arithmetic<'a> {
+    rest: &'a str,
+    operation: bool,
+}
+
+impl Arithmetic<'_> {
+    fn consume(&mut self, token: char) -> bool {
+        let Some(rest) = self.rest.trim_start().strip_prefix(token) else {
+            return false;
+        };
+        self.rest = rest;
+        true
+    }
+
+    fn sum(&mut self) -> Option<f64> {
+        let mut result = self.product()?;
+        loop {
+            if self.consume('+') {
+                result += self.product()?;
+            } else if self.consume('-') {
+                result -= self.product()?;
+            } else {
+                return Some(result);
+            }
+            self.operation = true;
+        }
+    }
+
+    fn product(&mut self) -> Option<f64> {
+        let mut result = self.factor()?;
+        loop {
+            if self.consume('*') {
+                result *= self.factor()?;
+            } else if self.consume('/') {
+                let divisor = self.factor()?;
+                if divisor == 0.0 {
+                    return None;
+                }
+                result /= divisor;
+            } else {
+                return Some(result);
+            }
+            self.operation = true;
+        }
+    }
+
+    fn factor(&mut self) -> Option<f64> {
+        if self.consume('-') {
+            return Some(-self.factor()?);
+        }
+        if self.consume('+') {
+            return self.factor();
+        }
+        if self.consume('(') {
+            let value = self.sum()?;
+            return self.consume(')').then_some(value);
+        }
+        let text = self.rest.trim_start();
+        let length = text.bytes().take_while(|b| b.is_ascii_digit() || *b == b'.').count();
+        let (number, rest) = text.split_at(length);
+        let value = number.parse().ok()?;
+        self.rest = rest;
+        Some(value)
+    }
+}
+
 fn url_encode_query(q: &str) -> String {
     let mut out = String::with_capacity(q.len() * 2);
     for b in q.bytes() {
@@ -91,7 +194,7 @@ fn url_encode_query(q: &str) -> String {
 /// requests so they route to the `agy` AI brain.
 pub fn match_fast(text: &str) -> Option<FastAction> {
     let clean = strip_prefix_polite(text);
-    let lower = clean.to_lowercase();
+    let lower = clean.to_ascii_lowercase();
     if lower.is_empty() {
         return None;
     }
@@ -271,24 +374,44 @@ pub fn match_fast(text: &str) -> Option<FastAction> {
     }
 
     // App / Website launch: English prefixes ("open <x>") or Hinglish suffixes ("<x> kholo / open karo / chalao").
-    let name = lower
-        .strip_prefix("open the ")
-        .or_else(|| lower.strip_prefix("open "))
-        .or_else(|| lower.strip_prefix("launch the "))
-        .or_else(|| lower.strip_prefix("launch "))
-        .or_else(|| lower.strip_prefix("start the "))
-        .or_else(|| lower.strip_prefix("start "))
-        .or_else(|| lower.strip_suffix(" khol do"))
-        .or_else(|| lower.strip_suffix(" kholo"))
-        .or_else(|| lower.strip_suffix(" open karo"))
-        .or_else(|| lower.strip_suffix(" chalao"))?
-        .trim();
+    let name = if let Some(prefix) = ["open the ", "open ", "launch the ", "launch ", "start the ", "start "]
+        .into_iter()
+        .find(|prefix| lower.starts_with(prefix))
+    {
+        &clean[prefix.len()..]
+    } else {
+        let suffix = [" khol do", " kholo", " open karo", " chalao"]
+            .into_iter()
+            .find(|suffix| lower.ends_with(suffix))?;
+        &clean[..clean.len() - suffix.len()]
+    };
+    let mut name = name.trim();
+    for suffix in [" please", " for me"] {
+        if name.to_ascii_lowercase().ends_with(suffix) {
+            name = name[..name.len() - suffix.len()].trim_end_matches([',', ' ']);
+        }
+    }
     let name = name
-        .strip_suffix(" please")
-        .unwrap_or(name)
-        .trim_end_matches([',', ' ']);
-    let name = name.strip_suffix(" for me").unwrap_or(name);
+        .strip_prefix('"')
+        .and_then(|name| name.strip_suffix('"'))
+        .unwrap_or(name);
+    if let Some(action) = known_open(&name.to_ascii_lowercase()) {
+        return Some(action);
+    }
+    if !is_open_candidate(name) {
+        return None;
+    }
+    Some(FastAction {
+        label: format!("Opening {name}…"),
+        subject: name.into(),
+        kind: ActionKind::Launch,
+        target: name.into(),
+        verify_exes: vec![],
+        verify_titles: vec![],
+    })
+}
 
+fn known_open(name: &str) -> Option<FastAction> {
     let (subject, kind, target, exes, titles): (&str, ActionKind, &str, Vec<&'static str>, Vec<&'static str>) =
         match name {
             "chrome" | "google chrome" | "chrome browser" | "browser" => {
@@ -456,26 +579,66 @@ pub fn match_fast(text: &str) -> Option<FastAction> {
     })
 }
 
-#[cfg(windows)]
-pub fn launch(action: &FastAction) -> Result<(), String> {
-    use windows::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
-    use windows::core::{HSTRING, PCWSTR, w};
-
-    let target = HSTRING::from(&action.target);
-    let status =
-        unsafe { ShellExecuteW(None, w!("open"), &target, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) }.0 as isize;
-    if status <= 32 {
-        return Err(format!(
-            "Windows could not open {} (shell error {status})",
-            action.subject
-        ));
+pub(crate) fn is_open_candidate(name: &str) -> bool {
+    if name.is_empty() || name.len() > 2_048 || name.chars().any(char::is_control) {
+        return false;
     }
-    Ok(())
+    if let [drive, b':', b'\\' | b'/', rest @ ..] = name.as_bytes()
+        && drive.is_ascii_alphabetic()
+    {
+        return !rest
+            .iter()
+            .any(|b| matches!(b, b':' | b'"' | b'<' | b'>' | b'|' | b'*' | b'?'));
+    }
+    name.chars().any(char::is_alphanumeric)
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '.' | '-' | '_' | '+' | '(' | ')'))
+}
+
+#[cfg(windows)]
+pub fn launch(action: &FastAction, is_cancelled: impl Fn() -> bool) -> Result<(), String> {
+    crate::win::launch::open_local(action, is_cancelled)
+}
+
+#[cfg(windows)]
+pub(crate) fn planner_open_alias(name: &str) -> Option<FastAction> {
+    known_open(&name.to_ascii_lowercase())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn evaluates_only_explicit_local_arithmetic() {
+        assert_eq!(calculate("2 + 2").as_deref(), Some("4"));
+        assert_eq!(
+            calculate("Hey ARGUS, what is 7 plus 6 / (2 - 4)?").as_deref(),
+            Some("4")
+        );
+        assert_eq!(calculate("calculate 0.1 plus 0.2").as_deref(), Some("0.3"));
+        assert_eq!(calculate("calculate -(2.5 × 2)").as_deref(), Some("-5"));
+        for rejected in ["tell me 2 + 2", "7 / 0", "1 + (3", "3+4 hello", "2", "2; 4", "1e2+3"] {
+            assert!(calculate(rejected).is_none(), "{rejected}");
+        }
+    }
+
+    #[test]
+    fn matches_literal_local_names_and_paths_without_parsing_shell_syntax() {
+        let action = match_fast(r#"Open "C:\Users\Example\Notes & Plans\ÄÖ.txt""#).unwrap();
+        assert_eq!(action.target, r"C:\Users\Example\Notes & Plans\ÄÖ.txt");
+        assert!(action.verify_titles.is_empty());
+        assert_eq!(match_fast("Open Zed").unwrap().target, "Zed");
+        for rejected in [
+            r"open \\remote\share",
+            "open cmd /c whoami",
+            "open ms-settings:network",
+            "open foo | bar",
+        ] {
+            assert!(match_fast(rejected).is_none(), "{rejected}");
+        }
+    }
 
     #[test]
     fn matches_common_jarvis_commands_without_hardcoded_coords() {

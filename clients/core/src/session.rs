@@ -154,6 +154,16 @@ struct InputRefusal {
     hint: &'static str,
 }
 
+struct LiveAudio {
+    ready: bool,
+    speak: bool,
+    voice_seq: Option<u32>,
+    voice: Option<Vec<u8>>,
+}
+
+// Bound a single protocol chunk to one second of PCM16 mono at 24 kHz.
+const MAX_LIVE_PCM_BYTES: usize = 24_000 * 2;
+
 /// Only attribute refusals when the plan identifies exactly one input family.
 fn refusal_hint(events: &[plan::PlannedEvent]) -> Option<&'static str> {
     let (mut pointer, mut keys) = (false, false);
@@ -205,6 +215,7 @@ pub struct Client<T: Transport> {
     asker: Option<ConfirmAsker>,
     observer: Option<CommandObserver>,
     audio_seq: u32,
+    live_audio: Option<LiveAudio>,
     /// The last pixel click this client posted, with the frame it was in:
     /// a password field under it has focus for the `type` after it.
     clicked: Option<((i64, i64), Mapping)>,
@@ -248,6 +259,7 @@ impl<T: Transport> Client<T> {
             asker: None,
             observer: None,
             audio_seq: 0,
+            live_audio: None,
             clicked: None,
             secure_focus: false,
             log: Vec::new(),
@@ -401,6 +413,9 @@ impl<T: Transport> Client<T> {
         if self.stop_if_cancelled() || self.stopped || self.guard.tripped().is_some() {
             return Ok(false);
         }
+        if self.live_audio.is_some() {
+            return Ok(false);
+        }
         // Live layout first (#748): bounds, windows and input must agree
         // with the OS right now, not with startup coordinates.
         self.b.capture.refresh();
@@ -519,7 +534,19 @@ impl<T: Transport> Client<T> {
         let text = match incoming? {
             // Only when nothing has arrived: a stop already sent comes first.
             None => return self.run_queue().map(|_| None),
-            Some(Incoming::Binary(_)) => return Ok(None), // agent voice: not in this skeleton
+            Some(Incoming::Binary(frame)) => {
+                if let Some(live) = self.live_audio.as_mut().filter(|live| live.ready && live.speak) {
+                    let (kind, _, seq, pcm) = media::decode(&frame)?;
+                    if kind == MediaKind::VoiceOut {
+                        validate_live_pcm(pcm)?;
+                        if live.voice_seq.is_none_or(|previous| seq > previous) {
+                            live.voice_seq = Some(seq);
+                            live.voice = Some(pcm.to_vec());
+                        }
+                    }
+                }
+                return Ok(None);
+            }
             Some(Incoming::Closed) => return Err(closed(self.t.close_reason())),
             Some(Incoming::Text(t)) => t,
         };
@@ -546,10 +573,16 @@ impl<T: Transport> Client<T> {
                 .log
                 .push(without_typed_text(&format!("brain error {}: {}", e.code, e.message))),
             BrainEvent::Commands(c) => {
+                if self.live_audio.is_some() {
+                    return Err("desktop commands are disabled in voice-only Live mode".into());
+                }
                 self.queue.extend(c.cmds.iter().cloned());
                 self.run_queue()?;
             }
             BrainEvent::ConfirmRequest(r) => {
+                if self.live_audio.is_some() {
+                    return Err("desktop confirmations are disabled in voice-only Live mode".into());
+                }
                 let mut approved = !self.stopped
                     && match (self.cfg.confirm, self.asker.as_mut()) {
                         (ConfirmPolicy::Approve, _) => true,
@@ -575,6 +608,9 @@ impl<T: Transport> Client<T> {
                 )?;
             }
             BrainEvent::AxQuery(q) => {
+                if self.live_audio.is_some() {
+                    return Err("accessibility queries are disabled in voice-only Live mode".into());
+                }
                 // Only the bound target's elements; without one, nothing (no other app is read).
                 let (elements, frame) = match (self.binding(), self.frames.back().map(|(_, m)| *m)) {
                     (Some(target), Some(m)) => {
@@ -597,7 +633,28 @@ impl<T: Transport> Client<T> {
                     },
                 )?;
             }
-            BrainEvent::TaskUpdated(_) | BrainEvent::Other(_) => {}
+            BrainEvent::LiveState(state) if !state.on => {
+                self.live_audio = None;
+            }
+            BrainEvent::LiveState(state) => {
+                if let Some(live) = self.live_audio.as_mut() {
+                    if state.voice_only != Some(true) || state.audio_rate != Some(24_000) {
+                        live.ready = false;
+                        live.voice = None;
+                        return Err("Live requires voice-only acknowledgment and 24 kHz mono PCM16".into());
+                    }
+                    live.ready = true;
+                }
+            }
+            BrainEvent::LiveActivity(activity) if activity.interrupted == Some(true) => {
+                if let Some(live) = self.live_audio.as_mut() {
+                    live.voice = None;
+                }
+            }
+            BrainEvent::LiveActivity(_)
+            | BrainEvent::LiveTranscript(_)
+            | BrainEvent::TaskUpdated(_)
+            | BrainEvent::Other(_) => {}
         }
         Ok(())
     }
@@ -872,6 +929,54 @@ impl<T: Transport> Client<T> {
         self.t.send_binary(frame)
     }
 
+    /// Request voice-only Live after obtaining the user's recipient consent.
+    /// No Live audio can be sent before the brain acknowledges this boundary.
+    pub fn start_live(&mut self, provider: &str, speak: bool) -> Result<(), String> {
+        if self.session.is_none() || self.live_audio.is_some() || self.stopped || self.stop_if_cancelled() {
+            return Err("Live requires a connected, active session with no existing Live session".into());
+        }
+        self.send(
+            ev::LIVE_START,
+            &LiveStart {
+                provider: Some(provider.to_string()),
+                speak: Some(speak),
+                voice_only: Some(true),
+            },
+        )?;
+        self.live_audio = Some(LiveAudio {
+            ready: false,
+            speak,
+            voice_seq: None,
+            voice: None,
+        });
+        Ok(())
+    }
+
+    pub fn send_live_audio(&mut self, pcm: &[u8]) -> Result<(), String> {
+        if self.stopped || self.stop_if_cancelled() || !self.live_audio.as_ref().is_some_and(|live| live.ready) {
+            return Err("Live is not ready for microphone audio".into());
+        }
+        validate_live_pcm(pcm)?;
+        self.send_audio(pcm)
+    }
+
+    /// Take the latest VoiceOut chunk after calling pump. Keep only one
+    /// unclaimed chunk so a stalled consumer cannot create a backlog here.
+    pub fn take_live_voice(&mut self) -> Option<Vec<u8>> {
+        if self.stopped || self.stop_if_cancelled() {
+            return None;
+        }
+        self.live_audio.as_mut().and_then(|live| live.voice.take())
+    }
+
+    /// Drop any pending voice immediately, then ask the brain to end Live.
+    pub fn stop_live(&mut self) -> Result<(), String> {
+        if self.live_audio.take().is_some() {
+            self.send(ev::LIVE_STOP, &json!({}))?;
+        }
+        Ok(())
+    }
+
     /// The talk keys were let go: the brain transcribes what it got. `pointer`
     /// is where a spoken "click" lands (global physical pixels).
     pub fn end_audio(&mut self, pointer: Option<[f64; 2]>) -> Result<(), String> {
@@ -906,9 +1011,10 @@ impl<T: Transport> Client<T> {
     }
 
     /// `open "name"`: no input events. A session with a target app opens only
-    /// that app (`Notepad` is `notepad.exe`). Dry-run plans it; the clients
-    /// have no launcher yet, so acting says so instead of acknowledging it.
-    fn open(&self, name: &str) -> Result<Value, String> {
+    /// that app (`Notepad` is `notepad.exe`). Dry-run plans it without resolving or opening it.
+    fn open(&mut self, name: &str) -> Result<Value, String> {
+        use crate::backend::Opened;
+
         let app = |s: &str| s.trim().to_lowercase().trim_end_matches(".exe").to_string();
         if let CaptureScope::Private { name: target, .. } = &self.cfg.scope
             && app(name) != app(target)
@@ -918,7 +1024,15 @@ impl<T: Transport> Client<T> {
         if self.cfg.mode == Mode::DryRun {
             return Ok(json!({ "via": "dry-run", "planned": ["open"] }));
         }
-        Err("bad_command: this client cannot open apps or folders yet".into())
+        if self.cancel_requested() {
+            return Err("bad_command: stopped by the user".into());
+        }
+        Ok(match self.b.input.open(name, self.cfg.scope.binding())? {
+            Opened::App(app) => json!({ "via": "launcher", "open": "app", "opened_app": app }),
+            Opened::Folder => json!({ "via": "launcher", "open": "folder" }),
+            Opened::Url => json!({ "via": "launcher", "open": "url" }),
+            Opened::File => json!({ "via": "launcher" }),
+        })
     }
 
     fn run_element(&mut self, c: &WireCommand, line: &Line) -> Result<Value, String> {
@@ -1081,6 +1195,13 @@ impl<T: Transport> Client<T> {
     pub fn refusal_hints(&self) -> impl Iterator<Item = String> + '_ {
         self.refusals.iter().map(|r| format!("{}: {}", r.cmd_id, r.hint))
     }
+}
+
+fn validate_live_pcm(pcm: &[u8]) -> Result<(), String> {
+    if pcm.is_empty() || pcm.len() % 2 != 0 || pcm.len() > MAX_LIVE_PCM_BYTES {
+        return Err("Live audio must contain whole PCM16 samples in a bounded chunk".into());
+    }
+    Ok(())
 }
 
 /// Exit, an error or a panic: never leave a key or button down.

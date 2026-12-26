@@ -28,6 +28,7 @@ pub enum UiAction {
     Save { settings: Settings, key: String },
     Task(String),
     ToggleTalk,
+    LiveTalk,
     VoiceTest(String),
     Stop,
 }
@@ -95,7 +96,7 @@ fn snapshot_json(s: &UiSnapshot) -> String {
     hist.push(']');
     let v = &s.settings.visual;
     format!(
-        r#"{{"status":{},"state":{},"talk_keys":{},"talking":{},"mic_level":{:.3},"voice":{},"inputs":{},"history":{},"settings":{{"model":{},"mode":{},"drive_allowed":{},"voice_enabled":{},"control_enabled":{},"speak":{},"private":{},"stt":{},"input_device":{},"output_device":{},"listen_mode":{},"tts_engine":{},"tts_voice":{},"tts_speed":{},"tts_volume":{},"vad_sensitivity":{},"reduce_rumble":{},"endpoint_ms":{},"visual":{{"preset":{},"theme":{},"accent":{},"cursor_scale":{:.2},"cursor_speed":{:.2},"anim_intensity":{:.2},"motion_trail":{},"target_highlight":{},"opacity":{:.2},"sound_effects":{},"reduced_motion":{}}}}}}}"#,
+        r#"{{"status":{},"state":{},"talk_keys":{},"talking":{},"mic_level":{:.3},"voice":{},"inputs":{},"history":{},"settings":{{"model":{},"fast_model":{},"live_model":{},"mode":{},"drive_allowed":{},"voice_enabled":{},"control_enabled":{},"speak":{},"private":{},"stt":{},"input_device":{},"output_device":{},"listen_mode":{},"tts_engine":{},"tts_voice":{},"tts_speed":{},"tts_volume":{},"vad_sensitivity":{},"reduce_rumble":{},"endpoint_ms":{},"visual":{{"preset":{},"theme":{},"accent":{},"cursor_scale":{:.2},"cursor_speed":{:.2},"anim_intensity":{:.2},"motion_trail":{},"target_highlight":{},"opacity":{:.2},"sound_effects":{},"reduced_motion":{}}}}}}}"#,
         json_escape(&s.status),
         json_escape(&s.state),
         json_escape(&s.talk_keys),
@@ -105,6 +106,8 @@ fn snapshot_json(s: &UiSnapshot) -> String {
         s.inputs,
         hist,
         json_escape(&s.settings.model),
+        json_escape(&s.settings.fast_model),
+        json_escape(&s.settings.live_model),
         json_escape(s.settings.mode.as_str()),
         s.settings.drive_allowed,
         s.settings.voice_enabled,
@@ -265,6 +268,12 @@ fn handle_conn(
             for (k, v) in form {
                 match k.as_str() {
                     "model" if !v.trim().is_empty() => next.model = v.trim().to_string(),
+                    "fast_model" if v.trim().is_empty() || crate::router::gemini_spec(v.trim(), "gemini") => {
+                        next.fast_model = v.trim().to_string();
+                    }
+                    "live_model" if v.trim().is_empty() || crate::router::gemini_spec(v.trim(), "gemini-live") => {
+                        next.live_model = v.trim().to_string();
+                    }
                     "mode" => next.mode = Mode::parse(v.trim()).unwrap_or(next.mode),
                     "private" => next.private = v.trim().to_string(),
                     "stt" if !v.trim().is_empty() => next.stt = v.trim().to_string(),
@@ -349,6 +358,10 @@ fn handle_conn(
         }
         ("POST", "/api/talk") => {
             cb(UiAction::ToggleTalk);
+            respond(stream, "200 OK", "application/json", br#"{"ok":true}"#)
+        }
+        ("POST", "/api/live") => {
+            cb(UiAction::LiveTalk);
             respond(stream, "200 OK", "application/json", br#"{"ok":true}"#)
         }
         ("POST", "/api/stop") => {
@@ -643,8 +656,17 @@ const PAGE_HTML: &str = r##"<!doctype html>
       <div class="card">
         <div class="card-title">AI Brain</div>
         <div class="row">
-          <div class="row-info"><div class="row-label">Brain Provider</div><div class="row-desc">Persistent warm <code>agy:default</code> session (~2.9 s follow-up turns, zero API key needed).</div></div>
+          <div class="row-info"><div class="row-label">Primary provider</div><div class="row-desc">Handles complex requests and requests without a fast route.</div></div>
           <input type="text" id="model" placeholder="agy:default">
+        </div>
+        <div class="row">
+          <div class="row-info"><div class="row-label">Fast Gemini model</div><div class="row-desc">Optional. Handles short questions and single-app writing requests.</div></div>
+          <input type="text" id="fast_model" placeholder="gemini:&lt;model&gt;">
+        </div>
+        <div class="row">
+          <div class="row-info"><div class="row-label">Gemini Live model</div><div class="row-desc">Optional. Streams microphone audio after you choose Talk with Gemini Live and accept the disclosure.</div></div>
+          <input type="text" id="live_model" placeholder="gemini-live:&lt;model&gt;">
+          <button class="btn" id="liveTalkBtn" disabled>Talk with Gemini Live</button>
         </div>
         <div class="row">
           <div class="row-info"><div class="row-label">API Key (Optional)</div><div class="row-desc">Only required for OpenAI, Anthropic, Gemini, or OpenRouter.</div></div>
@@ -796,6 +818,8 @@ const PAGE_HTML: &str = r##"<!doctype html>
       mode: selectedMode,
       private: document.getElementById('private').value,
       model: document.getElementById('model').value || 'agy:default',
+      fast_model: document.getElementById('fast_model').value,
+      live_model: document.getElementById('live_model').value,
       api_key: document.getElementById('api_key').value,
       preset: selectedPreset,
       theme: document.getElementById('theme').value,
@@ -831,6 +855,11 @@ const PAGE_HTML: &str = r##"<!doctype html>
   };
   document.getElementById('stopBtn').onclick = async () => {
     try { await fetch('/api/stop', { method: 'POST' }); setTimeout(poll, 100); } catch {}
+  };
+
+  document.getElementById('liveTalkBtn').onclick = async () => {
+    try { await fetch('/api/live', { method: 'POST' }); setTimeout(poll, 100); }
+    catch { showToast('ARGUS engine is not running'); }
   };
 
   document.querySelectorAll('[data-test]').forEach(button => {
@@ -954,6 +983,9 @@ const PAGE_HTML: &str = r##"<!doctype html>
         }
         document.getElementById('private').value = s.private || '';
         document.getElementById('model').value = s.model || 'agy:default';
+        document.getElementById('fast_model').value = s.fast_model || '';
+        document.getElementById('live_model').value = s.live_model || '';
+        document.getElementById('liveTalkBtn').disabled = !s.live_model || !s.voice_enabled;
         selectedMode = s.mode || 'background';
         selectedPreset = v.preset || 'balanced';
         document.getElementById('theme').value = v.theme || 'dark';

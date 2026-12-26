@@ -7,6 +7,7 @@ pub mod capture;
 pub mod ground;
 pub mod input;
 pub mod jpeg;
+pub(crate) mod launch;
 pub mod monitor;
 pub mod probe;
 mod voice;

@@ -63,6 +63,10 @@ pub trait Input {
     fn name(&self) -> &'static str;
     /// The app may cancel while a multi-event input operation is in progress.
     fn set_cancel_flag(&mut self, _cancel: std::sync::Arc<std::sync::atomic::AtomicBool>) {}
+    /// Open a resolved desktop target through the native launcher, when supported.
+    fn open(&mut self, _name: &str, _target: Option<TargetBinding>) -> Result<Opened, String> {
+        Err("bad_command: this client cannot open apps or folders yet".into())
+    }
     /// Post events. Background mode delivers to `target` only (no pointer
     /// takeover); drive mode posts system input. Returns `observed.via`.
     fn post(
@@ -91,6 +95,13 @@ pub trait Input {
     fn let_go(&mut self) -> Result<Vec<String>, String> {
         self.release_all()
     }
+}
+
+pub enum Opened {
+    App(String),
+    Folder,
+    Url,
+    File,
 }
 
 /// Every OS seam a client needs, boxed so the session is OS-neutral.

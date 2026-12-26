@@ -76,6 +76,12 @@ pub enum ToWorker {
         text: String,
         pointer: Option<[f64; 2]>,
         cancel: Arc<AtomicBool>,
+        model_override: Option<String>,
+    },
+    Live {
+        id: u64,
+        cancel: Arc<AtomicBool>,
+        playback: Arc<std::sync::Mutex<()>>,
     },
     Stop,
     Mode(Mode),
@@ -206,6 +212,8 @@ impl VisualConfig {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
     pub model: String,
+    pub fast_model: String,
+    pub live_model: String,
     pub mode: Mode,
     pub drive_allowed: bool,
     /// Allow microphone / push-to-talk voice input right from the main UI.
@@ -237,6 +245,8 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             model: DEFAULT_MODEL.into(),
+            fast_model: String::new(),
+            live_model: String::new(),
             mode: Mode::Background,
             drive_allowed: false,
             voice_enabled: true,
@@ -266,6 +276,8 @@ impl Settings {
             let v = v.trim();
             match k.trim() {
                 "model" if !v.is_empty() => s.model = v.into(),
+                "fast_model" if crate::router::fast_model_spec(v) => s.fast_model = v.into(),
+                "live_model" if crate::router::gemini_spec(v, "gemini-live") => s.live_model = v.into(),
                 "mode" => s.mode = Mode::parse(v).unwrap_or(s.mode),
                 "drive_allowed" => s.drive_allowed = v == "true",
                 "voice_enabled" => s.voice_enabled = v == "true",
@@ -321,8 +333,10 @@ impl Settings {
 
     pub fn format(&self) -> String {
         format!(
-            "model={}\nmode={}\ndrive_allowed={}\nvoice_enabled={}\ncontrol_enabled={}\nspeak={}\nprivate={}\nstt={}\ninput_device={}\noutput_device={}\nlisten_mode={}\ntts_engine={}\ntts_voice={}\ntts_speed={}\ntts_volume={}\nvad_sensitivity={}\nreduce_rumble={}\nendpoint_ms={}\npreset={}\ntheme={}\naccent={}\ncursor_scale={:.2}\ncursor_speed={:.2}\nanim_intensity={:.2}\nmotion_trail={}\ntarget_highlight={}\nopacity={:.2}\nsound_effects={}\nreduced_motion={}\n",
+            "model={}\nfast_model={}\nlive_model={}\nmode={}\ndrive_allowed={}\nvoice_enabled={}\ncontrol_enabled={}\nspeak={}\nprivate={}\nstt={}\ninput_device={}\noutput_device={}\nlisten_mode={}\ntts_engine={}\ntts_voice={}\ntts_speed={}\ntts_volume={}\nvad_sensitivity={}\nreduce_rumble={}\nendpoint_ms={}\npreset={}\ntheme={}\naccent={}\ncursor_scale={:.2}\ncursor_speed={:.2}\nanim_intensity={:.2}\nmotion_trail={}\ntarget_highlight={}\nopacity={:.2}\nsound_effects={}\nreduced_motion={}\n",
             self.model,
+            self.fast_model,
+            self.live_model,
             self.mode.as_str(),
             self.drive_allowed,
             self.voice_enabled,
@@ -556,6 +570,7 @@ pub fn key_env(model: &str) -> Option<&'static str> {
         "gemini" | "gemini-live" | "gemini-computer-use" => Some("GEMINI_API_KEY"),
         "openrouter" => Some("OPENROUTER_API_KEY"),
         "deepseek" => Some("DEEPSEEK_API_KEY"),
+        "nvidia" => Some("NVIDIA_API_KEY"),
         _ => None,
     }
 }
@@ -660,6 +675,7 @@ mod tests {
             Some("OPENROUTER_API_KEY")
         );
         assert_eq!(key_env("anthropic:claude-haiku-5-5"), Some("ANTHROPIC_API_KEY"));
+        assert_eq!(key_env("nvidia:meta/llama-3.1-8b-instruct"), Some("NVIDIA_API_KEY"));
         assert_eq!(key_env("fake:demo"), None);
         assert_eq!(key_env("agy:default"), None, "agy CLI needs no key");
         assert_eq!(key_env("ollama:llama4"), None, "local models need no key");
@@ -669,6 +685,8 @@ mod tests {
     fn settings_round_trip_and_never_start_in_drive_unless_allowed() {
         let s = Settings {
             model: "openrouter:google/gemini-3.1-flash-lite".into(),
+            fast_model: "gemini:test-fast".into(),
+            live_model: "gemini-live:test-live".into(),
             mode: Mode::Guide,
             drive_allowed: true,
             voice_enabled: true,

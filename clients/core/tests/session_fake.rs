@@ -1274,6 +1274,84 @@ fn push_to_talk_sends_pcm_frames_then_the_end_with_the_pointer() {
     assert_eq!(brain.expect(ev::INPUT_AUDIO_END), json!({"pointer": null}));
 }
 
+#[test]
+fn live_audio_is_gated_on_readiness_and_stops_without_stale_voice() {
+    use media::MediaKind::{AudioIn, VoiceOut};
+
+    let (mut c, mut brain, _h) = session(Mode::DryRun, false);
+    let pcm = [0, 0, 1, 0];
+    assert!(c.send_live_audio(&pcm).is_err());
+    c.start_live("fake:fixture", true).unwrap();
+    assert_eq!(
+        brain.expect(ev::LIVE_START),
+        json!({"provider": "fake:fixture", "speak": true, "voice_only": true})
+    );
+    assert!(c.send_live_audio(&pcm).is_err());
+    assert!(brain.idle(), "no microphone bytes before readiness");
+    brain.0.send_binary(media::encode(VoiceOut, 1.0, 1, &pcm)).unwrap();
+    c.pump(T).unwrap();
+    assert!(c.take_live_voice().is_none());
+
+    brain.say(
+        ev::LIVE_STATE,
+        json!({"on": true, "provider": "fake:fixture", "audio_rate": 24000}),
+    );
+    assert!(c.pump(T).is_err(), "an older brain did not confirm voice-only mode");
+    assert!(c.send_live_audio(&pcm).is_err());
+    brain.say(
+        ev::LIVE_STATE,
+        json!({"on": true, "provider": "fake:fixture", "audio_rate": 24000, "voice_only": true}),
+    );
+    assert!(matches!(
+        c.pump(T).unwrap(),
+        Some(BrainEvent::LiveState(LiveState { on: true, .. }))
+    ));
+    assert!(c.send_live_audio(&[1]).is_err(), "partial PCM sample");
+    assert!(c.send_live_audio(&vec![0; 48002]).is_err(), "oversized PCM");
+    assert!(brain.idle());
+    c.send_live_audio(&pcm).unwrap();
+    assert_eq!(brain.expect("media")["kind"], json!(AudioIn as u8));
+    assert!(!c.capture_once().unwrap(), "no screenshots in voice-only Live mode");
+    brain.say(
+        ev::COMMANDS,
+        json!({"cmds": [{"cmd_id": "test", "line": "press return"}]}),
+    );
+    assert!(
+        c.pump(T).is_err(),
+        "desktop commands are rejected in voice-only Live mode"
+    );
+
+    brain.0.send_binary(media::encode(VoiceOut, 2.0, 2, &pcm)).unwrap();
+    c.pump(T).unwrap();
+    assert_eq!(c.take_live_voice().as_deref(), Some(pcm.as_slice()));
+    brain.0.send_binary(media::encode(VoiceOut, 2.0, 2, &pcm)).unwrap();
+    c.pump(T).unwrap();
+    assert!(
+        c.take_live_voice().is_none(),
+        "duplicate voice chunks are not played again"
+    );
+    brain.0.send_binary(media::encode(VoiceOut, 3.0, 3, &[1])).unwrap();
+    assert!(c.pump(T).is_err(), "malformed voice does not enter the playback queue");
+
+    brain.0.send_binary(media::encode(VoiceOut, 4.0, 4, &pcm)).unwrap();
+    c.pump(T).unwrap();
+    brain.say(
+        ev::LIVE_ACTIVITY,
+        json!({"who": "agent", "active": false, "interrupted": true}),
+    );
+    assert!(matches!(c.pump(T).unwrap(), Some(BrainEvent::LiveActivity(_))));
+    assert!(
+        c.take_live_voice().is_none(),
+        "interruption discards the unplayed chunk"
+    );
+    c.stop_live().unwrap();
+    brain.expect(ev::LIVE_STOP);
+    assert!(c.send_live_audio(&pcm).is_err());
+    brain.0.send_binary(media::encode(VoiceOut, 5.0, 5, &pcm)).unwrap();
+    c.pump(T).unwrap();
+    assert!(c.take_live_voice().is_none(), "late voice after Stop is ignored");
+}
+
 fn login_tree() -> Vec<AxNode> {
     let field = |title: &str, rect| AxNode {
         role: "field".into(),

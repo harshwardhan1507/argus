@@ -823,7 +823,11 @@ def test_live_interruption_discards_the_unfinished_reply(complete_after_interrup
         return agent, [json.loads(c.args[0]) for c in s.ws.send.await_args_list]
 
     agent, events = asyncio.run(run())
-    assert [(e["type"], e["data"]) for e in events] == [
+    completed = ("live.activity", {"who": "agent", "active": False})
+    wire_events = [(e["type"], e["data"]) for e in events]
+    assert wire_events.count(completed) == 1 + int(complete_after_interrupt)
+    assert wire_events[-1] == completed
+    assert [event for event in wire_events if event != completed] == [
         ("live.transcript", {"role": "agent", "text": "I was going to ", "final": False}),
         ("live.activity", {"who": "agent", "active": False, "interrupted": True}),
         ("live.transcript", {"role": "agent", "text": "Okay, ", "final": False}),
@@ -832,6 +836,72 @@ def test_live_interruption_discards_the_unfinished_reply(complete_after_interrup
     ]
     assert agent.metrics.interrupts == 1
     assert [entry["agent"] for entry in agent.trace if "agent" in entry] == ["Okay, I stopped."]
+
+
+def test_live_turn_completion_signals_even_when_there_was_no_transcript():
+    async def run():
+        s = Session(Config(provider="fake:scripted", decider="local", grounder=""), ws=AsyncMock())
+        agent = LiveAgent(s, FakeLiveBackend(), None, None)
+        try:
+            await agent._on_event(LiveEvent("turn_complete"))
+            return [json.loads(c.args[0]) for c in s.ws.send.await_args_list]
+        finally:
+            await s.close()
+
+    events = asyncio.run(run())
+    assert [(e["type"], e["data"]) for e in events] == [("live.activity", {"who": "agent", "active": False})]
+
+
+def test_live_voice_only_disables_frames_and_desktop_tools_at_the_brain():
+    async def run():
+        s, _ = local_session()
+        s.ws = AsyncMock()
+        await s.receive(json.dumps({"type": "live.start", "data": {"voice_only": True}}))
+        try:
+            agent = s.live
+            assert agent is not None
+            sent = [json.loads(c.args[0]) for c in s.ws.send.await_args_list]
+            ready = next(event["data"] for event in sent if event["type"] == "live.state")
+            assert ready["on"] and ready["voice_only"] and "fps" not in ready
+            assert agent.backend.tools == []
+            assert "cannot see the screen" in agent.backend.system
+            # There is already a fixture frame in the session from local_session.
+            assert s.ring.newest() is not None
+            assert all(task.get_coro().__name__ != "_frames" for task in agent.loops)
+            assert agent.backend.frames_sent == 0
+            await agent._on_event(LiveEvent("tool_call", name="act", args={"lines": ["press tab"]}, call_id="call_1"))
+            assert agent.backend.results == [
+                ("act", {"ok": False, "error": "desktop tools are disabled in voice-only mode"})
+            ]
+            assert not agent.tasks
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
+def test_live_voice_only_rejects_custom_gemini_endpoint(monkeypatch):
+    monkeypatch.setenv("FREEFALL_GEMINI_BASE_URL", "https://custom.example/v1beta")
+    backend = Mock(side_effect=AssertionError("the custom endpoint must never be contacted"))
+    monkeypatch.setattr("freefall.live.make_backend", backend)
+
+    async def run():
+        s = Session(Config(provider="fake:scripted", decider="local", grounder=""), ws=AsyncMock())
+        try:
+            await s.receive(
+                json.dumps(
+                    {"type": "live.start", "data": {"provider": "gemini-live:gemini-live-1", "voice_only": True}}
+                )
+            )
+            assert s.live is None
+            sent = [json.loads(c.args[0]) for c in s.ws.send.await_args_list]
+            failure = next(event["data"] for event in sent if event["type"] == "live.state")
+            assert not failure["on"] and "official Gemini Live endpoint" in failure["error"]
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+    backend.assert_not_called()
 
 
 @pytest.mark.parametrize("complete_after_interrupt", [False, True])
