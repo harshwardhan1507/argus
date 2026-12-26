@@ -2533,6 +2533,110 @@ fn route_request(ui: &mut Ui, text: String, pointer: voice::Pointer) {
         );
         return;
     }
+    if crate::router::is_text_only_qa(&text) {
+        diagnostic_event(ui, json!({"event":"intent_recognized","intent":"TextOnlyQA"}));
+        ui.fsm
+            .transition(ui.active_req, AgentState::Reasoning, Some("Thinking…"));
+        set_status(ui, "Thinking…", ArrowTone::Thinking, None);
+        let req_id = ui.active_req;
+        let main_raw = ui.main.0 as isize;
+        let fast_tx = ui.fast_tx.clone();
+        let post = ui.post.clone();
+        let cancel = ui.request_cancel.clone();
+        let model = ui.settings.fast_model.clone();
+        let fallback_env = std::env::var("FREEFALL_FALLBACK_PROVIDER")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| crate::app::DEFAULT_FALLBACK_MODEL.to_string());
+        std::thread::spawn(move || {
+            let exe = std::env::current_exe().unwrap_or_default();
+            let bundled = crate::brain::bundled_python(&exe);
+            let env = |k: &str| std::env::var(k).ok();
+            let exists = |p: &std::path::Path| p.is_file();
+            let py = crate::doctor::find_python(bundled, &exe, &env, &exists)
+                .map(|(p, _)| p)
+                .unwrap_or_else(|| std::path::PathBuf::from("python"));
+            let script = r#"
+import asyncio, sys
+from freefall.config import Config
+from freefall.providers import get_provider
+from freefall.providers.base import Message
+
+async def main():
+    spec = sys.argv[1]
+    fb = sys.argv[2]
+    q = sys.argv[3]
+    cfg = Config(fallback_provider=fb, ttft_timeout_s=7.0)
+    p = get_provider(spec, cfg)
+    msgs = [
+        Message("system", "Answer concisely in 1 short sentence suitable for voice output. No markdown."),
+        Message("user", q),
+    ]
+    out = []
+    async for ch in p.stream(msgs, max_tokens=200):
+        out.append(ch)
+    print("".join(out).strip())
+
+asyncio.run(main())
+"#;
+            let output = std::process::Command::new(&py)
+                .args(["-I", "-B", "-c", script, &model, &fallback_env, &text])
+                .output();
+            if cancel.load(Ordering::Acquire) {
+                return;
+            }
+            let event = match output {
+                Ok(out) if out.status.success() => {
+                    let ans = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if ans.is_empty() {
+                        FastEvent::Finish {
+                            req_id,
+                            state: AgentState::Failed,
+                            label: "No answer returned".into(),
+                            tone: ArrowTone::Error,
+                            hide_after_ms: 2600,
+                            log: "Text Q&A returned empty response".into(),
+                        }
+                    } else {
+                        (post)(ToUi::Say(ans.clone()));
+                        FastEvent::Finish {
+                            req_id,
+                            state: AgentState::Completed,
+                            label: ans.clone(),
+                            tone: ArrowTone::Idle,
+                            hide_after_ms: 3200,
+                            log: ans,
+                        }
+                    }
+                }
+                Ok(out) => {
+                    let err = String::from_utf8_lossy(&out.stderr);
+                    let short = err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("API error");
+                    FastEvent::Finish {
+                        req_id,
+                        state: AgentState::Failed,
+                        label: short.chars().take(60).collect(),
+                        tone: ArrowTone::Error,
+                        hide_after_ms: 3200,
+                        log: format!("Error: {short}"),
+                    }
+                }
+                Err(e) => FastEvent::Finish {
+                    req_id,
+                    state: AgentState::Failed,
+                    label: "Python unavailable".into(),
+                    tone: ArrowTone::Error,
+                    hide_after_ms: 2600,
+                    log: format!("Error: {e}"),
+                },
+            };
+            let _ = fast_tx.send(event);
+            unsafe {
+                let _ = PostMessageW(Some(HWND(main_raw as *mut _)), WM_FAST_EVENT, WPARAM(0), LPARAM(0));
+            }
+        });
+        return;
+    }
     diagnostic_event(ui, json!({"event":"intent_recognized","intent":"Brain task"}));
     ui.fsm
         .transition(ui.active_req, AgentState::Reasoning, Some("Preparing brain request…"));

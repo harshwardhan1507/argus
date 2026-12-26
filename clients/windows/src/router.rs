@@ -69,9 +69,47 @@ pub(crate) fn remote_with_images<'a>(text: &str, primary: &'a str, fast: &'a str
     default
 }
 
+/// True when `text` is a short self-contained knowledge question that does NOT
+/// reference the screen, UI elements, or local desktop actions — so it can be
+/// answered directly over text-only HTTPS in ~0.4–1.0s with zero screenshot
+/// upload tokens and zero screen-screening 503s.
+pub(crate) fn is_text_only_qa(text: &str) -> bool {
+    let t = text.trim().to_ascii_lowercase();
+    if t.is_empty() || t.len() > 200 || t.contains(['\n', '\r', ';']) {
+        return false;
+    }
+    let starts_qa = [
+        "what ", "what's ", "whats ", "who ", "who's ", "when ", "where ", "why ", "how ", "explain ", "define ",
+        "tell me ",
+    ]
+    .iter()
+    .any(|p| t.starts_with(p));
+    if !starts_qa {
+        return false;
+    }
+    let screen_words = [
+        "screen", "window", "this ", "that ", "here", "click", "open", "close", "type", "write", "button", "tab",
+        "page", "app", "file", "folder", "read ", "look at", "see ", "showing", "cursor", "scroll", "select",
+        "notepad", "chrome", "edge",
+    ];
+    !screen_words.iter().any(|w| t.contains(w))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_only_qa_skips_screen_questions_and_desktop_commands() {
+        assert!(is_text_only_qa("What is the capital of Japan?"));
+        assert!(is_text_only_qa("who invented Python"));
+        assert!(is_text_only_qa("Explain quantum computing simply"));
+        assert!(!is_text_only_qa("What is on my screen?"));
+        assert!(!is_text_only_qa("Click this button"));
+        assert!(!is_text_only_qa("Open Notepad"));
+        assert!(!is_text_only_qa("Write 1 2 3 in Notepad"));
+        assert!(!is_text_only_qa("What does this window say?"));
+    }
 
     #[test]
     fn a_configured_fast_model_routes_short_questions_and_single_app_writes() {
