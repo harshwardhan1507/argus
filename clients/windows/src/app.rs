@@ -243,6 +243,9 @@ pub struct Settings {
     pub endpoint_ms: u32,
     pub isle_theme: String,
     pub smoke_opacity: u16,
+    /// Fast mode for low-risk non-sensitive local & Q&A actions.
+    /// Never bypasses credential, send, delete, purchase, login, or close confirmations.
+    pub turbo_mode: bool,
     /// Visual customization and animation preset.
     pub visual: VisualConfig,
 }
@@ -272,6 +275,7 @@ impl Default for Settings {
             endpoint_ms: 850,
             isle_theme: "glass".into(),
             smoke_opacity: 82,
+            turbo_mode: false,
             visual: VisualConfig::default(),
         }
     }
@@ -308,6 +312,7 @@ impl Settings {
                 "vad_sensitivity" => s.vad_sensitivity = v.parse::<u32>().unwrap_or(65).min(100),
                 "endpoint_ms" => s.endpoint_ms = v.parse::<u32>().unwrap_or(850).clamp(250, 3000),
                 "isle_theme" if matches!(v, "black" | "glass" | "clear") => s.isle_theme = v.into(),
+                "turbo_mode" => s.turbo_mode = v == "true",
                 "smoke_opacity" => s.smoke_opacity = v.parse::<u16>().unwrap_or(82).clamp(35, 96),
                 "preset" => s.visual.preset = VisualPreset::parse(v),
                 "theme" if matches!(v, "dark" | "light" | "system") => s.visual.theme = v.into(),
@@ -347,7 +352,7 @@ impl Settings {
 
     pub fn format(&self) -> String {
         format!(
-            "model={}\nfast_model={}\nlive_model={}\nmode={}\ndrive_allowed={}\nvoice_enabled={}\ncontrol_enabled={}\nspeak={}\nprivate={}\nstt={}\ninput_device={}\noutput_device={}\nlisten_mode={}\ntts_engine={}\ntts_voice={}\ntts_speed={}\ntts_volume={}\nvad_sensitivity={}\nreduce_rumble={}\nendpoint_ms={}\nisle_theme={}\nsmoke_opacity={}\npreset={}\ntheme={}\naccent={}\ncursor_scale={:.2}\ncursor_speed={:.2}\nanim_intensity={:.2}\nmotion_trail={}\ntarget_highlight={}\nopacity={:.2}\nsound_effects={}\nreduced_motion={}\n",
+            "model={}\nfast_model={}\nlive_model={}\nmode={}\ndrive_allowed={}\nvoice_enabled={}\ncontrol_enabled={}\nspeak={}\nprivate={}\nstt={}\ninput_device={}\noutput_device={}\nlisten_mode={}\ntts_engine={}\ntts_voice={}\ntts_speed={}\ntts_volume={}\nvad_sensitivity={}\nreduce_rumble={}\nendpoint_ms={}\nisle_theme={}\nsmoke_opacity={}\nturbo_mode={}\npreset={}\ntheme={}\naccent={}\ncursor_scale={:.2}\ncursor_speed={:.2}\nanim_intensity={:.2}\nmotion_trail={}\ntarget_highlight={}\nopacity={:.2}\nsound_effects={}\nreduced_motion={}\n",
             self.model,
             self.fast_model,
             self.live_model,
@@ -370,6 +375,7 @@ impl Settings {
             self.endpoint_ms,
             self.isle_theme,
             self.smoke_opacity,
+            self.turbo_mode,
             self.visual.preset.as_str(),
             self.visual.theme,
             self.visual.accent,
@@ -723,6 +729,7 @@ mod tests {
             endpoint_ms: 1100,
             isle_theme: "clear".into(),
             smoke_opacity: 70,
+            turbo_mode: true,
             visual: VisualConfig::for_preset(VisualPreset::Immersive),
         };
         assert_eq!(Settings::parse(&s.format()), s);
