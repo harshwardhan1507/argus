@@ -331,7 +331,7 @@ mod telemetry_tests {
 
 fn append_log(record: &Value) {
     if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
-        let path = PathBuf::from(dir).join("Freefall").join("telemetry.jsonl");
+        let path = PathBuf::from(dir).join("ARGUS").join("telemetry.jsonl");
         let _ = path.parent().map(std::fs::create_dir_all);
         use std::io::Write;
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
