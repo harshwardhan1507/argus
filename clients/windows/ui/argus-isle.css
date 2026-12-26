@@ -1,0 +1,527 @@
+/* ARGUS Phase 6 — Isle-Inspired Obsidian Glass Design System
+ * Self-contained stylesheet (no external CDN URLs or remote fonts).
+ * WebView2 DefaultBackgroundColor = 0 requires transparent html/body.
+ */
+
+:root,
+html[data-theme="glass"] {
+  --argus-surface: rgba(12, 12, 16, var(--argus-smoke, 0.82));
+  --argus-surface-elevated: rgba(20, 20, 26, calc(var(--argus-smoke, 0.82) * 0.96));
+  --argus-sidebar-bg: rgba(8, 8, 12, 0.42);
+  --argus-backdrop: blur(28px) saturate(160%);
+  --argus-shadow:
+    0 20px 50px rgba(0, 0, 0, 0.52),
+    0 4px 14px rgba(0, 0, 0, 0.36),
+    inset 0 1px 0 rgba(255, 255, 255, 0.14);
+}
+
+html[data-theme="black"] {
+  --argus-surface: #09090b;
+  --argus-surface-elevated: #111114;
+  --argus-sidebar-bg: #050507;
+  --argus-backdrop: none;
+  --argus-shadow:
+    0 20px 48px rgba(0, 0, 0, 0.72),
+    0 4px 12px rgba(0, 0, 0, 0.55),
+    inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+html[data-theme="clear"] {
+  --argus-surface: rgba(12, 12, 16, 0.34);
+  --argus-surface-elevated: rgba(20, 20, 28, 0.42);
+  --argus-sidebar-bg: rgba(8, 8, 14, 0.24);
+  --argus-backdrop: blur(36px) saturate(180%);
+  --argus-shadow:
+    0 20px 52px rgba(0, 0, 0, 0.38),
+    0 4px 16px rgba(0, 0, 0, 0.22),
+    inset 0 1px 0 rgba(255, 255, 255, 0.22);
+}
+
+:root {
+  /* Core Tokens */
+  --argus-font: 'Inter', 'Segoe UI Variable', 'Segoe UI', sans-serif;
+  --argus-mono: 'Cascadia Mono', 'JetBrains Mono', 'Consolas', monospace;
+  --argus-border: 1px solid rgba(255, 255, 255, 0.24);
+  --argus-border-subtle: 1px solid rgba(255, 255, 255, 0.10);
+  --argus-card-bg: rgba(255, 255, 255, 0.05);
+  --argus-card-bg-hover: rgba(255, 255, 255, 0.085);
+  --argus-card-border: 1px solid rgba(255, 255, 255, 0.08);
+  --argus-card-radius: 14px;
+
+  /* Typography */
+  --argus-text: #FFFFFF;
+  --argus-text-muted: rgba(255, 255, 255, 0.58);
+  --argus-text-dim: rgba(255, 255, 255, 0.38);
+
+  /* State Accents */
+  --accent-idle: #FFFFFF;
+  --accent-listening: #38BDF8;
+  --accent-working: #A78BFA;
+  --accent-danger: #EF4444;
+  --accent-amber: #F59E0B;
+  --accent-safe: #22C55E;
+
+  /* Motion */
+  --argus-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --argus-duration: 240ms;
+  --argus-duration-fast: 160ms;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  background: transparent;
+  color: var(--argus-text);
+  font-family: var(--argus-font);
+  font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+  overflow: hidden;
+  user-select: none;
+}
+
+button,
+input,
+select {
+  font-family: inherit;
+  color: inherit;
+  font-variant-numeric: tabular-nums;
+}
+
+input,
+textarea {
+  user-select: text;
+}
+
+/* Shared Glass Surface */
+.isle-surface {
+  background: var(--argus-surface);
+  backdrop-filter: var(--argus-backdrop);
+  -webkit-backdrop-filter: var(--argus-backdrop);
+  border: var(--argus-border);
+  box-shadow: var(--argus-shadow);
+  transition:
+    width var(--argus-duration) var(--argus-ease),
+    height var(--argus-duration) var(--argus-ease),
+    border-radius var(--argus-duration) var(--argus-ease),
+    border-color var(--argus-duration) var(--argus-ease),
+    box-shadow var(--argus-duration) var(--argus-ease),
+    background-color var(--argus-duration) var(--argus-ease),
+    opacity var(--argus-duration-fast) var(--argus-ease),
+    transform var(--argus-duration) var(--argus-ease);
+}
+
+/* Bento Sub-card */
+.bento-card {
+  background: var(--argus-card-bg);
+  border: var(--argus-card-border);
+  border-radius: var(--argus-card-radius);
+  padding: 12px 14px;
+  transition:
+    background-color var(--argus-duration-fast) var(--argus-ease),
+    border-color var(--argus-duration-fast) var(--argus-ease);
+}
+
+.bento-card.interactive:hover {
+  background: var(--argus-card-bg-hover);
+  border-color: rgba(255, 255, 255, 0.14);
+}
+
+.bento-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.bento-title {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--argus-text-muted);
+  margin: 0 0 6px 2px;
+}
+
+/* Status Dots & Badges */
+.status-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: var(--accent-idle);
+}
+
+.status-dot.safe,
+.status-dot.online {
+  background: var(--accent-safe);
+  box-shadow: 0 0 8px rgba(34, 197, 94, 0.65);
+}
+
+.status-dot.listening {
+  background: var(--accent-listening);
+  box-shadow: 0 0 8px rgba(56, 189, 248, 0.65);
+}
+
+.status-dot.working {
+  background: var(--accent-working);
+  box-shadow: 0 0 8px rgba(167, 139, 250, 0.65);
+}
+
+.status-dot.danger {
+  background: var(--accent-danger);
+  box-shadow: 0 0 8px rgba(239, 68, 68, 0.65);
+}
+
+.status-dot.amber {
+  background: var(--accent-amber);
+  box-shadow: 0 0 8px rgba(245, 158, 11, 0.65);
+}
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--argus-text);
+}
+
+.badge.safe {
+  color: #86EFAC;
+  background: rgba(34, 197, 94, 0.14);
+  border-color: rgba(34, 197, 94, 0.34);
+}
+
+.badge.listening {
+  color: #7DD3FC;
+  background: rgba(56, 189, 248, 0.14);
+  border-color: rgba(56, 189, 248, 0.34);
+}
+
+.badge.working {
+  color: #C4B5FD;
+  background: rgba(167, 139, 250, 0.14);
+  border-color: rgba(167, 139, 250, 0.34);
+}
+
+.badge.danger {
+  color: #FCA5A5;
+  background: rgba(239, 68, 68, 0.14);
+  border-color: rgba(239, 68, 68, 0.36);
+}
+
+.badge.muted {
+  color: var(--argus-text-muted);
+  background: rgba(255, 255, 255, 0.04);
+  border-color: rgba(255, 255, 255, 0.08);
+}
+
+/* Keycap */
+.keycap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  font-family: var(--argus-mono);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--argus-text);
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  box-shadow: inset 0 -1px 0 rgba(0, 0, 0, 0.35);
+}
+
+/* Buttons */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 9px;
+  font-size: 12px;
+  font-weight: 550;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--argus-text);
+  cursor: pointer;
+  transition:
+    background-color var(--argus-duration-fast) var(--argus-ease),
+    border-color var(--argus-duration-fast) var(--argus-ease),
+    transform var(--argus-duration-fast) var(--argus-ease);
+}
+
+.btn:hover {
+  background: rgba(255, 255, 255, 0.13);
+  border-color: rgba(255, 255, 255, 0.24);
+}
+
+.btn:active {
+  transform: scale(0.97);
+}
+
+.btn.btn-sm {
+  height: 24px;
+  padding: 0 8px;
+  font-size: 11px;
+  border-radius: 7px;
+}
+
+.btn.btn-danger {
+  background: rgba(239, 68, 68, 0.18);
+  border-color: rgba(239, 68, 68, 0.45);
+  color: #FECACA;
+}
+
+.btn.btn-danger:hover {
+  background: rgba(239, 68, 68, 0.28);
+  border-color: rgba(239, 68, 68, 0.65);
+}
+
+.btn.btn-approve {
+  background: rgba(34, 197, 94, 0.20);
+  border-color: rgba(34, 197, 94, 0.50);
+  color: #DCFCE7;
+}
+
+.btn.btn-approve:hover {
+  background: rgba(34, 197, 94, 0.30);
+  border-color: rgba(34, 197, 94, 0.72);
+}
+
+.btn.btn-pill {
+  border-radius: 999px;
+}
+
+/* Segmented Control */
+.segmented {
+  display: inline-flex;
+  padding: 3px;
+  border-radius: 10px;
+  background: rgba(0, 0, 0, 0.32);
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  gap: 2px;
+}
+
+.segmented button {
+  border: 0;
+  background: transparent;
+  color: var(--argus-text-muted);
+  font-size: 12px;
+  font-weight: 500;
+  padding: 5px 11px;
+  border-radius: 7px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background-color var(--argus-duration-fast) var(--argus-ease),
+    color var(--argus-duration-fast) var(--argus-ease);
+}
+
+.segmented button:hover {
+  color: var(--argus-text);
+}
+
+.segmented button[aria-pressed="true"],
+.segmented button.active {
+  background: rgba(255, 255, 255, 0.14);
+  color: #FFFFFF;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16);
+}
+
+/* iOS-Style Toggle Switch */
+.switch {
+  position: relative;
+  display: inline-flex;
+  width: 36px;
+  height: 20px;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.switch input {
+  opacity: 0;
+  width: 0;
+  height: 0;
+  position: absolute;
+}
+
+.switch-track {
+  position: absolute;
+  inset: 0;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  transition:
+    background-color var(--argus-duration-fast) var(--argus-ease),
+    border-color var(--argus-duration-fast) var(--argus-ease);
+}
+
+.switch-track::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  background: #FFFFFF;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.45);
+  transition: transform var(--argus-duration-fast) var(--argus-ease);
+}
+
+.switch input:checked + .switch-track {
+  background: rgba(34, 197, 94, 0.78);
+  border-color: rgba(34, 197, 94, 0.9);
+}
+
+.switch input:checked + .switch-track::after {
+  transform: translateX(16px);
+}
+
+.switch input:focus-visible + .switch-track {
+  outline: 2px solid var(--accent-listening);
+  outline-offset: 2px;
+}
+
+/* Range Slider */
+.isle-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 140px;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.18);
+  outline: none;
+  cursor: pointer;
+}
+
+.isle-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  background: #FFFFFF;
+  border: 1px solid rgba(0, 0, 0, 0.25);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
+  transition: transform var(--argus-duration-fast) var(--argus-ease);
+}
+
+.isle-slider::-webkit-slider-thumb:hover {
+  transform: scale(1.12);
+}
+
+/* Select Dropdown */
+.isle-select {
+  height: 28px;
+  padding: 0 26px 0 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  color: var(--argus-text);
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  outline: none;
+  cursor: pointer;
+  appearance: none;
+  -webkit-appearance: none;
+  background-image: linear-gradient(45deg, transparent 50%, rgba(255,255,255,0.65) 50%),
+    linear-gradient(135deg, rgba(255,255,255,0.65) 50%, transparent 50%);
+  background-position: calc(100% - 13px) 11px, calc(100% - 8px) 11px;
+  background-size: 5px 5px, 5px 5px;
+  background-repeat: no-repeat;
+}
+
+.isle-select:hover {
+  background-color: rgba(255, 255, 255, 0.12);
+  border-color: rgba(255, 255, 255, 0.24);
+}
+
+.isle-select option {
+  background: #141418;
+  color: #FFFFFF;
+}
+
+/* Compact Text Input */
+.isle-input {
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  color: var(--argus-text);
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  outline: none;
+  transition:
+    border-color var(--argus-duration-fast) var(--argus-ease),
+    background-color var(--argus-duration-fast) var(--argus-ease);
+}
+
+.isle-input::placeholder {
+  color: var(--argus-text-dim);
+}
+
+.isle-input:focus {
+  border-color: rgba(56, 189, 248, 0.65);
+  background: rgba(255, 255, 255, 0.09);
+}
+
+/* Slim Scrollbars */
+.isle-scroll::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+
+.isle-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.isle-scroll::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.16);
+  border-radius: 999px;
+}
+
+.isle-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.28);
+}
+
+/* Subtle Keyframes */
+@keyframes argus-pulse {
+  0%, 100% { opacity: 0.72; transform: scale(0.96); }
+  50% { opacity: 1; transform: scale(1.04); }
+}
+
+@keyframes argus-wave {
+  0%, 100% { transform: scaleY(0.32); }
+  50% { transform: scaleY(1); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

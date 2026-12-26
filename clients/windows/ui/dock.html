@@ -1,0 +1,824 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="glass">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ARGUS Dock</title>
+  <link rel="stylesheet" href="./argus-isle.css" />
+  <style>
+    body {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      overflow: hidden;
+    }
+
+    /* Root Morphing Container */
+    .dock {
+      position: relative;
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      will-change: width, height, border-radius;
+    }
+
+    /* Exact Approved Dimensions per State */
+    .dock[data-state="idle"] {
+      width: 28px;
+      height: 28px;
+      border-radius: 14px;
+      cursor: pointer;
+    }
+
+    .dock[data-state="pill"] {
+      width: 48px;
+      height: 240px;
+      border-radius: 24px;
+      flex-direction: column;
+      justify-content: space-between;
+      padding: 8px 0;
+    }
+
+    .dock[data-state="voice"] {
+      width: 260px;
+      height: 56px;
+      border-radius: 18px;
+      padding: 0 10px 0 12px;
+      justify-content: space-between;
+      gap: 8px;
+      border-color: rgba(56, 189, 248, 0.45);
+      box-shadow:
+        0 14px 36px rgba(0, 0, 0, 0.48),
+        0 0 18px rgba(56, 189, 248, 0.16),
+        inset 0 1px 0 rgba(255, 255, 255, 0.18);
+    }
+
+    .dock[data-state="flyout"] {
+      width: 360px;
+      height: 440px;
+      border-radius: 18px;
+      flex-direction: column;
+      align-items: stretch;
+      justify-content: flex-start;
+    }
+
+    .dock[data-state="safety"] {
+      width: 320px;
+      height: 120px;
+      border-radius: 16px;
+      flex-direction: column;
+      align-items: stretch;
+      justify-content: space-between;
+      padding: 12px 14px;
+      border-color: rgba(239, 68, 68, 0.58);
+      box-shadow:
+        0 18px 44px rgba(0, 0, 0, 0.62),
+        0 0 0 1px rgba(245, 158, 11, 0.28),
+        0 0 22px rgba(239, 68, 68, 0.24),
+        inset 0 1px 0 rgba(255, 255, 255, 0.14);
+    }
+
+    /* State Views */
+    .state-view {
+      display: none;
+      width: 100%;
+      height: 100%;
+    }
+
+    .dock[data-state="idle"] .view-idle,
+    .dock[data-state="pill"] .view-pill,
+    .dock[data-state="voice"] .view-voice,
+    .dock[data-state="flyout"] .view-flyout,
+    .dock[data-state="safety"] .view-safety {
+      display: flex;
+    }
+
+    /* 1. IDLE ORB (28x28) */
+    .view-idle {
+      align-items: center;
+      justify-content: center;
+    }
+
+    .orb-core {
+      width: 10px;
+      height: 10px;
+      border-radius: 999px;
+      background: var(--accent-idle);
+      box-shadow: 0 0 10px rgba(255, 255, 255, 0.65);
+      transition: background-color var(--argus-duration-fast) var(--argus-ease),
+        box-shadow var(--argus-duration-fast) var(--argus-ease);
+    }
+
+    .dock[data-accent="listening"] .orb-core {
+      background: var(--accent-listening);
+      box-shadow: 0 0 12px rgba(56, 189, 248, 0.85);
+      animation: argus-pulse 1.5s var(--argus-ease) infinite;
+    }
+
+    .dock[data-accent="working"] .orb-core {
+      background: var(--accent-working);
+      box-shadow: 0 0 12px rgba(167, 139, 250, 0.85);
+      animation: argus-pulse 1.2s var(--argus-ease) infinite;
+    }
+
+    .dock[data-accent="danger"] .orb-core {
+      background: var(--accent-danger);
+      box-shadow: 0 0 12px rgba(239, 68, 68, 0.85);
+    }
+
+    .dock[data-accent="safe"] .orb-core {
+      background: var(--accent-safe);
+      box-shadow: 0 0 12px rgba(34, 197, 94, 0.85);
+    }
+
+    /* 2. PILL RAIL (48x240, 7 outline SVG icons) */
+    .view-pill {
+      flex-direction: column;
+      align-items: center;
+      justify-content: space-between;
+      padding: 6px 0;
+    }
+
+    .pill-group {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .pill-divider {
+      width: 22px;
+      height: 1px;
+      background: rgba(255, 255, 255, 0.14);
+      margin: 2px 0;
+    }
+
+    .pill-btn {
+      position: relative;
+      width: 30px;
+      height: 28px;
+      border: 0;
+      border-radius: 10px;
+      background: transparent;
+      color: rgba(255, 255, 255, 0.72);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      padding: 0;
+      transition:
+        background-color var(--argus-duration-fast) var(--argus-ease),
+        color var(--argus-duration-fast) var(--argus-ease),
+        transform var(--argus-duration-fast) var(--argus-ease);
+    }
+
+    .pill-btn:hover {
+      background: rgba(255, 255, 255, 0.12);
+      color: #FFFFFF;
+    }
+
+    .pill-btn.active {
+      background: rgba(255, 255, 255, 0.16);
+      color: #FFFFFF;
+    }
+
+    .pill-btn[data-action="voice"] {
+      color: var(--accent-listening);
+    }
+
+    .pill-btn svg {
+      width: 16px;
+      height: 16px;
+      stroke: currentColor;
+      stroke-width: 1.75;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+      fill: none;
+    }
+
+    /* 3. VOICE CAPSULE (260x56) */
+    .view-voice {
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .waveform {
+      display: flex;
+      align-items: center;
+      gap: 2.5px;
+      height: 22px;
+      flex-shrink: 0;
+    }
+
+    .wave-bar {
+      width: 2.5px;
+      height: 18px;
+      border-radius: 999px;
+      background: var(--accent-listening);
+      transform-origin: center;
+      animation: argus-wave 0.9s var(--argus-ease) infinite;
+    }
+
+    .wave-bar:nth-child(2) { animation-delay: 0.12s; height: 22px; }
+    .wave-bar:nth-child(3) { animation-delay: 0.24s; height: 14px; }
+    .wave-bar:nth-child(4) { animation-delay: 0.36s; height: 20px; }
+    .wave-bar:nth-child(5) { animation-delay: 0.48s; height: 12px; }
+
+    .dock[data-accent="working"] .wave-bar {
+      background: var(--accent-working);
+    }
+
+    .voice-meta {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .voice-transcript {
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--argus-text);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .voice-sub {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+    }
+
+    .tier-badge {
+      font-size: 9.5px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: #C4B5FD;
+      background: rgba(167, 139, 250, 0.16);
+      border: 1px solid rgba(167, 139, 250, 0.32);
+      border-radius: 999px;
+      padding: 0 5px;
+      line-height: 15px;
+    }
+
+    .voice-stop {
+      height: 28px;
+      padding: 0 11px;
+      border-radius: 999px;
+      border: 1px solid rgba(239, 68, 68, 0.65);
+      background: rgba(239, 68, 68, 0.24);
+      color: #FEE2E2;
+      font-size: 11.5px;
+      font-weight: 600;
+      cursor: pointer;
+      flex-shrink: 0;
+      transition: background-color var(--argus-duration-fast) var(--argus-ease);
+    }
+
+    .voice-stop:hover {
+      background: rgba(239, 68, 68, 0.42);
+    }
+
+    /* 4. FLYOUT BENTO PANEL (360x440) */
+    .view-flyout {
+      flex-direction: column;
+      padding: 12px;
+      gap: 10px;
+    }
+
+    .flyout-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 0 2px;
+    }
+
+    .flyout-brand {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 12.5px;
+      font-weight: 650;
+      letter-spacing: 0.02em;
+    }
+
+    .flyout-close {
+      width: 24px;
+      height: 24px;
+      border-radius: 8px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--argus-text-muted);
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 0;
+    }
+
+    .flyout-close:hover {
+      background: rgba(255, 255, 255, 0.10);
+      color: #FFFFFF;
+    }
+
+    .flyout-scroll {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      padding-right: 2px;
+    }
+
+    .card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 6px;
+    }
+
+    .card-title {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--argus-text);
+    }
+
+    .card-title svg {
+      width: 13px;
+      height: 13px;
+      stroke: currentColor;
+      stroke-width: 1.8;
+      fill: none;
+      opacity: 0.85;
+    }
+
+    .card-meta {
+      font-size: 10.5px;
+      color: var(--argus-text-muted);
+    }
+
+    .card-body {
+      font-size: 12px;
+      line-height: 1.42;
+      color: rgba(255, 255, 255, 0.84);
+    }
+
+    .bento-grid-2 {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+
+    .mini-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 3px 0;
+      font-size: 11.5px;
+      color: rgba(255, 255, 255, 0.82);
+    }
+
+    .mini-row + .mini-row {
+      border-top: 1px solid rgba(255, 255, 255, 0.06);
+    }
+
+    .mini-row span.time {
+      color: var(--argus-text-muted);
+      font-size: 10.5px;
+      flex-shrink: 0;
+    }
+
+    .flyout-ask {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding-top: 4px;
+      border-top: 1px solid rgba(255, 255, 255, 0.08);
+    }
+
+    .flyout-ask .isle-input {
+      flex: 1;
+      height: 30px;
+      border-radius: 10px;
+    }
+
+    /* 5. SAFETY PROMPT (320x120) */
+    .view-safety {
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .safety-head {
+      display: flex;
+      align-items: flex-start;
+      gap: 9px;
+    }
+
+    .safety-icon {
+      width: 24px;
+      height: 24px;
+      border-radius: 8px;
+      background: rgba(239, 68, 68, 0.16);
+      border: 1px solid rgba(245, 158, 11, 0.40);
+      color: #FCA5A5;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
+    .safety-copy {
+      min-width: 0;
+      flex: 1;
+    }
+
+    .safety-title {
+      font-size: 11.5px;
+      font-weight: 650;
+      color: #FEE2E2;
+      margin-bottom: 2px;
+    }
+
+    .safety-summary {
+      font-size: 11.5px;
+      line-height: 1.35;
+      color: rgba(255, 255, 255, 0.86);
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+    }
+
+    .safety-actions {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 8px;
+    }
+  </style>
+</head>
+<body>
+  <div id="dock" class="dock isle-surface" data-state="idle" data-accent="idle" role="region" aria-label="ARGUS Dock">
+    <!-- 1. IDLE (28x28) -->
+    <div class="state-view view-idle" id="idleTrigger" title="ARGUS — hover or click">
+      <span class="orb-core"></span>
+    </div>
+
+    <!-- 2. PILL (48x240, 7 outline SVG icons) -->
+    <nav class="state-view view-pill" aria-label="ARGUS Quick Dock">
+      <div class="pill-group">
+        <!-- 1. Voice / Ask -->
+        <button class="pill-btn" data-action="voice" title="Voice / Ask (Ctrl+Shift+Space)" aria-label="Voice / Ask">
+          <svg viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
+        </button>
+        <!-- 2. Calendar -->
+        <button class="pill-btn" data-action="module" data-module="calendar" title="Calendar" aria-label="Calendar">
+          <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
+        </button>
+        <!-- 3. Gmail -->
+        <button class="pill-btn" data-action="module" data-module="gmail" title="Gmail" aria-label="Gmail">
+          <svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/></svg>
+        </button>
+        <!-- 4. GitHub -->
+        <button class="pill-btn" data-action="module" data-module="github" title="GitHub" aria-label="GitHub">
+          <svg viewBox="0 0 24 24"><circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M13 6h3a2 2 0 0 1 2 2v7"/><line x1="6" y1="9" x2="6" y2="21"/></svg>
+        </button>
+        <!-- 5. PDF Notes -->
+        <button class="pill-btn" data-action="module" data-module="pdf" title="PDF Notes" aria-label="PDF Notes">
+          <svg viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+        </button>
+        <!-- 6. Activity -->
+        <button class="pill-btn" data-action="module" data-module="activity" title="Activity" aria-label="Activity">
+          <svg viewBox="0 0 24 24"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+        </button>
+      </div>
+
+      <div class="pill-group">
+        <div class="pill-divider"></div>
+        <!-- 7. Settings (bottom) -->
+        <button class="pill-btn" data-action="open_settings" title="Settings" aria-label="Settings">
+          <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
+        </button>
+      </div>
+    </nav>
+
+    <!-- 3. VOICE CAPSULE (260x56) -->
+    <div class="state-view view-voice">
+      <div class="waveform" aria-hidden="true">
+        <span class="wave-bar"></span>
+        <span class="wave-bar"></span>
+        <span class="wave-bar"></span>
+        <span class="wave-bar"></span>
+        <span class="wave-bar"></span>
+      </div>
+      <div class="voice-meta">
+        <div class="voice-transcript" id="voiceTranscript">Listening…</div>
+        <div class="voice-sub">
+          <span class="tier-badge" id="voiceTier">Tier 1</span>
+          <span id="voiceHint" style="font-size:10px;color:var(--argus-text-muted);">Speak naturally</span>
+        </div>
+      </div>
+      <button class="voice-stop" id="voiceStopBtn" type="button">Stop</button>
+    </div>
+
+    <!-- 4. FLYOUT BENTO PANEL (360x440) -->
+    <div class="state-view view-flyout">
+      <div class="flyout-header">
+        <div class="flyout-brand">
+          <span class="status-dot safe" id="flyoutDot"></span>
+          <span id="flyoutTitle">Morning Briefing</span>
+        </div>
+        <button class="flyout-close" id="flyoutCloseBtn" title="Collapse" aria-label="Collapse">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+
+      <div class="flyout-scroll isle-scroll">
+        <!-- Morning Briefing -->
+        <section class="bento-card interactive" data-section="briefing">
+          <div class="card-head">
+            <span class="card-title">
+              <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+              Morning Briefing
+            </span>
+            <span class="card-meta" id="briefingMeta">Ready</span>
+          </div>
+          <div class="card-body" id="briefingBody">Connect Calendar, Gmail, or GitHub to populate your daily summary.</div>
+        </section>
+
+        <!-- Calendar & Gmail Split Bento -->
+        <div class="bento-grid-2">
+          <section class="bento-card interactive" data-section="calendar">
+            <div class="card-head">
+              <span class="card-title">
+                <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
+                Calendar
+              </span>
+            </div>
+            <div id="calendarList">
+              <div class="mini-row"><span>No upcoming events</span><span class="time">—</span></div>
+            </div>
+          </section>
+
+          <section class="bento-card interactive" data-section="gmail">
+            <div class="card-head">
+              <span class="card-title">
+                <svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/></svg>
+                Gmail
+              </span>
+              <span class="card-meta" id="gmailCount">0</span>
+            </div>
+            <div id="gmailList">
+              <div class="mini-row"><span>Inbox clear</span><span class="time">—</span></div>
+            </div>
+          </section>
+        </div>
+
+        <!-- GitHub -->
+        <section class="bento-card interactive" data-section="github">
+          <div class="card-head">
+            <span class="card-title">
+              <svg viewBox="0 0 24 24"><circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M13 6h3a2 2 0 0 1 2 2v7"/><line x1="6" y1="9" x2="6" y2="21"/></svg>
+              GitHub
+            </span>
+            <span class="card-meta" id="githubMeta">0 PRs</span>
+          </div>
+          <div id="githubList">
+            <div class="mini-row"><span>No open review requests</span><span class="time">—</span></div>
+          </div>
+        </section>
+
+        <!-- PDF Notes -->
+        <section class="bento-card interactive" data-section="pdf">
+          <div class="card-head">
+            <span class="card-title">
+              <svg viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><polyline points="14 2 14 8 20 8"/></svg>
+              PDF Notes
+            </span>
+            <span class="card-meta" id="pdfMeta">Local index</span>
+          </div>
+          <div class="card-body" id="pdfBody">Drop or select a PDF note to ask grounded questions.</div>
+        </section>
+      </div>
+
+      <form class="flyout-ask" id="flyoutAskForm">
+        <input class="isle-input" id="flyoutInput" type="text" placeholder="Ask ARGUS…" autocomplete="off" />
+        <button class="btn btn-sm" type="submit">Ask</button>
+      </form>
+    </div>
+
+    <!-- 5. SAFETY PROMPT (320x120) -->
+    <div class="state-view view-safety" role="alertdialog" aria-labelledby="safetyTitle" aria-describedby="safetySummary">
+      <div class="safety-head">
+        <div class="safety-icon" aria-hidden="true">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+        </div>
+        <div class="safety-copy">
+          <div class="safety-title" id="safetyTitle">Confirmation Required</div>
+          <div class="safety-summary" id="safetySummary">Approve sensitive action before ARGUS proceeds.</div>
+        </div>
+      </div>
+      <div class="safety-actions">
+        <button class="btn btn-sm" id="safetyCancelBtn" type="button">Cancel (Esc)</button>
+        <button class="btn btn-sm btn-approve" id="safetyApproveBtn" type="button">Approve (Enter)</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      const VALID_STATES = new Set(['idle', 'pill', 'voice', 'flyout', 'safety']);
+      const VALID_THEMES = new Set(['black', 'glass', 'clear']);
+      const dockEl = document.getElementById('dock');
+      const voiceTranscriptEl = document.getElementById('voiceTranscript');
+      const voiceTierEl = document.getElementById('voiceTier');
+      const voiceHintEl = document.getElementById('voiceHint');
+      const safetySummaryEl = document.getElementById('safetySummary');
+      const flyoutTitleEl = document.getElementById('flyoutTitle');
+      const flyoutInputEl = document.getElementById('flyoutInput');
+
+      let activeSafetyId = null;
+
+      function sendCommand(payload) {
+        if (window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === 'function') {
+          window.chrome.webview.postMessage(payload);
+        }
+      }
+
+      function setState(state) {
+        if (!VALID_STATES.has(state)) return;
+        dockEl.dataset.state = state;
+        if (state === 'voice') dockEl.dataset.accent = 'listening';
+        else if (state === 'safety') dockEl.dataset.accent = 'danger';
+        else if (state === 'idle') dockEl.dataset.accent = 'idle';
+      }
+
+      function setTheme(mode) {
+        if (VALID_THEMES.has(mode)) {
+          document.documentElement.dataset.theme = mode;
+        }
+      }
+
+      function setSmoke(opacity) {
+        const num = Number(opacity);
+        if (Number.isFinite(num)) {
+          const clamped = Math.max(0.2, Math.min(1, num));
+          document.documentElement.style.setProperty('--argus-smoke', String(clamped));
+        }
+      }
+
+      function handleMessage(raw) {
+        let msg = raw;
+        if (typeof raw === 'string') {
+          try { msg = JSON.parse(raw); } catch (_) { return; }
+        }
+        if (!msg || typeof msg !== 'object') return;
+
+        const kind = msg.type || msg.event || msg.kind;
+        switch (kind) {
+          case 'state_changed':
+          case 'StateChanged':
+            if (msg.state) setState(msg.state);
+            break;
+          case 'theme_changed':
+          case 'ThemeChanged':
+            if (msg.mode) setTheme(msg.mode);
+            if (msg.smoke_opacity !== undefined) setSmoke(msg.smoke_opacity);
+            break;
+          case 'transcript':
+          case 'Transcript':
+            if (typeof msg.text === 'string') voiceTranscriptEl.textContent = msg.text || 'Listening…';
+            if (msg.tier) voiceTierEl.textContent = msg.tier;
+            if (msg.done) {
+              dockEl.dataset.accent = 'safe';
+              voiceHintEl.textContent = 'Done';
+            } else {
+              dockEl.dataset.accent = 'listening';
+              voiceHintEl.textContent = 'Live';
+            }
+            break;
+          case 'safety_prompt':
+          case 'SafetyPrompt':
+            activeSafetyId = msg.id || null;
+            if (msg.summary) safetySummaryEl.textContent = msg.summary;
+            setState('safety');
+            break;
+          case 'setting_updated':
+          case 'SettingUpdated':
+            if (msg.key === 'theme') setTheme(msg.value);
+            if (msg.key === 'smoke_opacity') setSmoke(msg.value);
+            break;
+          case 'accent':
+            if (msg.value) dockEl.dataset.accent = msg.value;
+            break;
+          case 'flyout_data':
+            if (msg.title) flyoutTitleEl.textContent = msg.title;
+            if (msg.briefing) document.getElementById('briefingBody').textContent = msg.briefing;
+            if (msg.pdf) document.getElementById('pdfBody').textContent = msg.pdf;
+            break;
+          default:
+            break;
+        }
+      }
+
+      // Event-driven WebView2 listener (no setInterval polling)
+      if (window.chrome && window.chrome.webview && typeof window.chrome.webview.addEventListener === 'function') {
+        window.chrome.webview.addEventListener('message', function (ev) {
+          handleMessage(ev.data);
+        });
+      }
+
+      // UI Interactions
+      document.getElementById('idleTrigger').addEventListener('click', function () {
+        sendCommand({ type: 'dock_click', state: 'idle' });
+      });
+
+      document.querySelectorAll('.pill-btn').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          const action = btn.dataset.action;
+          const mod = btn.dataset.module || null;
+          if (action === 'open_settings') {
+            sendCommand({ type: 'open_settings' });
+          } else if (action === 'voice') {
+            sendCommand({ type: 'voice_start' });
+          } else if (action === 'module') {
+            document.querySelectorAll('.pill-btn').forEach(function (b) { b.classList.remove('active'); });
+            btn.classList.add('active');
+            sendCommand({ type: 'open_module', module: mod });
+          }
+        });
+      });
+
+      document.getElementById('voiceStopBtn').addEventListener('click', function () {
+        sendCommand({ type: 'voice_stop' });
+      });
+
+      document.getElementById('flyoutCloseBtn').addEventListener('click', function () {
+        sendCommand({ type: 'collapse_dock' });
+      });
+
+      document.getElementById('flyoutAskForm').addEventListener('submit', function (e) {
+        e.preventDefault();
+        const text = flyoutInputEl.value.trim();
+        if (!text) return;
+        sendCommand({ type: 'ask', text: text });
+        flyoutInputEl.value = '';
+      });
+
+      flyoutInputEl.addEventListener('focus', function () {
+        sendCommand({ type: 'input_focus', allow: true });
+      });
+
+      flyoutInputEl.addEventListener('blur', function () {
+        sendCommand({ type: 'input_focus', allow: false });
+      });
+
+      document.getElementById('safetyCancelBtn').addEventListener('click', function () {
+        sendCommand({ type: 'safety_response', id: activeSafetyId, approved: false });
+        activeSafetyId = null;
+      });
+
+      document.getElementById('safetyApproveBtn').addEventListener('click', function () {
+        sendCommand({ type: 'safety_response', id: activeSafetyId, approved: true });
+        activeSafetyId = null;
+      });
+
+      document.addEventListener('keydown', function (e) {
+        const state = dockEl.dataset.state;
+        if (state === 'safety') {
+          if (e.key === 'Escape') {
+            e.preventDefault();
+            sendCommand({ type: 'safety_response', id: activeSafetyId, approved: false });
+            activeSafetyId = null;
+          } else if (e.key === 'Enter') {
+            e.preventDefault();
+            sendCommand({ type: 'safety_response', id: activeSafetyId, approved: true });
+            activeSafetyId = null;
+          }
+        } else if (e.key === 'Escape' && (state === 'flyout' || state === 'voice')) {
+          sendCommand({ type: 'collapse_dock' });
+        }
+      });
+
+      window.argusDock = {
+        setState: setState,
+        setTheme: setTheme,
+        setSmoke: setSmoke,
+        handleMessage: handleMessage
+      };
+    })();
+  </script>
+</body>
+</html>

@@ -26,6 +26,7 @@ pub mod background;
 pub mod badges;
 pub mod brain;
 pub mod cursor_mask;
+pub mod dock;
 pub mod doctor;
 pub mod frame;
 pub mod fsm;

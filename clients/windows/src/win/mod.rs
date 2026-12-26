@@ -4,6 +4,7 @@
 pub mod app;
 pub mod ax;
 pub mod capture;
+pub mod dock_host;
 pub mod ground;
 pub mod input;
 pub mod jpeg;
