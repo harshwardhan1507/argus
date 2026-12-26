@@ -130,7 +130,12 @@ fn uia_holds_password(uia: Option<&IUIAutomation>, h: HWND) -> bool {
         let Ok(el) = uia.ElementFromHandle(h) else {
             return true;
         };
-        if el.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(true) {
+        if el.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false) {
+            return true;
+        }
+        if let Ok(class) = el.CurrentClassName()
+            && crate::uia::is_password_class_name(&String::from_utf16_lossy(&class))
+        {
             return true;
         }
         let Ok(cond) = uia.CreatePropertyCondition(UIA_IsPasswordPropertyId, &truth) else {
@@ -357,7 +362,12 @@ pub(super) fn is_password_or_under(uia: &IUIAutomation, el: &IUIAutomationElemen
             if parent_pid as u32 != pid {
                 return false;
             }
-            if parent.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(true) {
+            if parent.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false) {
+                return true;
+            }
+            if let Ok(class) = parent.CurrentClassName()
+                && crate::uia::is_password_class_name(&String::from_utf16_lossy(&class))
+            {
                 return true;
             }
             cur = parent;

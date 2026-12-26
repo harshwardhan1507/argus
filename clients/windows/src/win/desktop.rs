@@ -19,7 +19,7 @@ use windows::Win32::UI::Accessibility::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::{input, probe};
-use crate::jarvis::{ActionKind, FastAction};
+use crate::jarvis::{ActionKind, EditCommand, FastAction};
 use crate::{app, winlist};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -112,27 +112,33 @@ impl Target {
 
     pub fn activate(&self, cancel: &AtomicBool) -> Result<(), String> {
         self.check(cancel)?;
-        unsafe {
-            if IsIconic(self.h()).as_bool() {
-                let _ = ShowWindowAsync(self.h(), SW_RESTORE);
-            }
-            if !self.foreground() {
-                let _ = SetForegroundWindow(self.h());
-            }
-        }
-        if !self.foreground() {
-            let uia = automation()?;
+        for attempt in 0..3 {
             unsafe {
-                if let Ok(root) = uia.ElementFromHandle(self.h()) {
-                    let _ = root.SetFocus();
+                if IsIconic(self.h()).as_bool() {
+                    let _ = ShowWindowAsync(self.h(), SW_RESTORE);
+                }
+                if !self.foreground() {
+                    let _ = SetForegroundWindow(self.h());
                 }
             }
+            if !self.foreground()
+                && let Ok(uia) = automation()
+            {
+                unsafe {
+                    if let Ok(root) = uia.ElementFromHandle(self.h()) {
+                        let _ = root.SetFocus();
+                    }
+                }
+            }
+            let wait_ms = if attempt == 0 { 450 } else { 300 };
+            if wait_for(cancel, wait_ms, || {
+                self.foreground() && !unsafe { IsIconic(self.h()) }.as_bool()
+            }) {
+                return Ok(());
+            }
+            self.check(cancel)?;
         }
-        wait_for(cancel, 700, || {
-            self.foreground() && !unsafe { IsIconic(self.h()) }.as_bool()
-        })
-        .then_some(())
-        .ok_or_else(|| "Windows did not give the selected app focus. Select it and try again.".into())
+        Err("Windows did not give the selected app focus. Select it and try again.".into())
     }
 
     pub fn description(&self) -> String {
@@ -215,8 +221,26 @@ impl Session {
                     .find(other)
             });
         }
-        if current.is_some() || action.verify_exes.is_empty() || !matches!(action.kind, CloseActive | CloseTab) {
+        if current.is_some() {
             return current.cloned();
+        }
+        // For unambiguous single-window browser/tab commands, allow fallback
+        // to the sole matching window even if focus briefly left the app.
+        let wants_browser = matches!(
+            action.kind,
+            NextTab | PrevTab | RestoreTab | BrowserBack | BrowserForward | BrowserRefresh
+        );
+        if wants_browser && action.verify_exes.is_empty() {
+            let windows = probe::raw_windows();
+            let mut candidates = windows
+                .iter()
+                .filter_map(Target::from_raw)
+                .filter(|t| is_browser_exe(&t.exe) || (matches!(action.kind, NextTab | PrevTab) && t.exe == "notepad"));
+            let only = candidates.next()?;
+            return candidates.next().is_none().then_some(only);
+        }
+        if action.verify_exes.is_empty() || !matches!(action.kind, CloseActive | CloseTab) {
+            return None;
         }
         // A named close may find an app in the background, but never by title.
         let windows = probe::raw_windows();
@@ -300,17 +324,27 @@ fn editor(uia: &IUIAutomation, t: &Target) -> Option<IUIAutomationElement> {
 }
 
 fn focus_editor(uia: &IUIAutomation, t: &Target, cancel: &AtomicBool) -> Result<IUIAutomationElement, String> {
-    let doc = editor(uia, t).ok_or("No editable Notepad document. Check for a Save changes dialog.")?;
-    t.check(cancel)?;
-    unsafe {
-        doc.SetFocus().map_err(|_| "Notepad could not focus its document")?;
-        if !wait_for(cancel, 500, || {
-            t.foreground() && doc.CurrentHasKeyboardFocus().is_ok_and(|v| v.as_bool())
-        }) {
-            return Err("Notepad did not keep keyboard focus".into());
+    let mut last_err = "No editable Notepad document. Check for a Save changes dialog.";
+    for _ in 0..3 {
+        t.check(cancel)?;
+        let Some(doc) = editor(uia, t) else {
+            last_err = "No editable Notepad document. Check for a Save changes dialog.";
+            std::thread::sleep(Duration::from_millis(80));
+            continue;
+        };
+        unsafe {
+            if doc.SetFocus().is_ok()
+                && wait_for(cancel, 450, || {
+                    t.foreground() && doc.CurrentHasKeyboardFocus().is_ok_and(|v| v.as_bool())
+                })
+            {
+                return Ok(doc);
+            }
         }
+        last_err = "Notepad did not keep keyboard focus";
+        std::thread::sleep(Duration::from_millis(60));
     }
-    Ok(doc)
+    Err(last_err.into())
 }
 
 fn text_snapshot(doc: &IUIAutomationElement) -> Option<(String, Option<String>)> {
@@ -449,6 +483,79 @@ fn tab(t: &Target, open: bool, mode: Mode, cancel: &Arc<AtomicBool>) -> Result<S
     Ok(if open { "Opened a new tab" } else { "Closed tab" }.into())
 }
 
+fn send_chord(t: &Target, keys: &[&str], mode: Mode, cancel: &Arc<AtomicBool>) -> Result<(), String> {
+    use PlannedEvent::{KeyDown, KeyUp};
+    let events = keys
+        .iter()
+        .map(|s| KeyDown { key: (*s).into() })
+        .chain(keys.iter().rev().map(|s| KeyUp { key: (*s).into() }))
+        .collect::<Vec<_>>();
+    post(t, &events, mode, cancel)
+}
+
+fn is_browser_exe(exe: &str) -> bool {
+    matches!(exe, "chrome" | "msedge" | "firefox" | "brave")
+}
+
+fn browser_action(t: &Target, kind: &ActionKind, mode: Mode, cancel: &Arc<AtomicBool>) -> Result<String, String> {
+    use ActionKind::*;
+    if mode != Mode::Drive {
+        return Err("Browser shortcuts require Drive mode. Background keeps your keyboard on the current app.".into());
+    }
+    let allowed = match kind {
+        NextTab | PrevTab => {
+            is_browser_exe(&t.exe) || matches!(t.exe.as_str(), "notepad" | "explorer" | "windowsterminal")
+        }
+        RestoreTab => is_browser_exe(&t.exe),
+        BrowserBack | BrowserForward | BrowserRefresh => is_browser_exe(&t.exe) || t.exe == "explorer",
+        ScrollUp | ScrollDown => true,
+        _ => false,
+    };
+    if !allowed {
+        return Err("Select a supported browser window for this action".into());
+    }
+    t.activate(cancel)?;
+    let (keys, label): (&[&str], &str) = match kind {
+        NextTab => (&["ctrl", "tab"], "Switched to next tab"),
+        PrevTab => (&["ctrl", "shift", "tab"], "Switched to previous tab"),
+        RestoreTab => (&["ctrl", "shift", "t"], "Restored closed tab"),
+        BrowserBack => (&["alt", "left"], "Went back"),
+        BrowserForward => (&["alt", "right"], "Went forward"),
+        BrowserRefresh => (&["f5"], "Refreshed page"),
+        ScrollDown => (&["pagedown"], "Scrolled down"),
+        ScrollUp => (&["pageup"], "Scrolled up"),
+        _ => unreachable!(),
+    };
+    send_chord(t, keys, mode, cancel)?;
+    Ok(label.into())
+}
+
+fn edit_shortcut(t: &Target, cmd: EditCommand, mode: Mode, cancel: &Arc<AtomicBool>) -> Result<String, String> {
+    if mode != Mode::Drive {
+        return Err("Editing shortcuts require Drive mode. Background keeps your keyboard on the current app.".into());
+    }
+    t.activate(cancel)?;
+    if t.exe == "notepad" {
+        let uia = automation()?;
+        let _ = focus_editor(&uia, t, cancel)?;
+    } else if cmd == EditCommand::NewLine {
+        // Never blindly press Enter outside a verified non-password Notepad editor;
+        // Enter can submit chat messages, payments, or login forms.
+        return Err("New line shortcut is restricted to verified Notepad documents".into());
+    }
+    let (keys, label): (&[&str], &str) = match cmd {
+        EditCommand::SelectAll => (&["ctrl", "a"], "Selected all"),
+        EditCommand::Copy => (&["ctrl", "c"], "Copied selection"),
+        EditCommand::Paste => (&["ctrl", "v"], "Pasted"),
+        EditCommand::Cut => (&["ctrl", "x"], "Cut selection"),
+        EditCommand::Undo => (&["ctrl", "z"], "Undid last change"),
+        EditCommand::Redo => (&["ctrl", "y"], "Redid change"),
+        EditCommand::NewLine => (&["return"], "Inserted new line"),
+    };
+    send_chord(t, keys, mode, cancel)?;
+    Ok(label.into())
+}
+
 pub(super) fn perform(t: &Target, action: &FastAction, mode: Mode, cancel: &Arc<AtomicBool>) -> Result<String, String> {
     use ActionKind::*;
     t.check(cancel)?;
@@ -459,6 +566,10 @@ pub(super) fn perform(t: &Target, action: &FastAction, mode: Mode, cancel: &Arc<
     match action.kind {
         Write => write(t, &action.target, mode, cancel),
         NewTab | CloseTab => tab(t, action.kind == NewTab, mode, cancel),
+        NextTab | PrevTab | RestoreTab | BrowserBack | BrowserForward | BrowserRefresh | ScrollUp | ScrollDown => {
+            browser_action(t, &action.kind, mode, cancel)
+        }
+        EditShortcut(cmd) => edit_shortcut(t, cmd, mode, cancel),
         SwitchWindow => {
             t.activate(cancel)?;
             Ok("Switched windows".into())

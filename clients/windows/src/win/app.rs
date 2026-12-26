@@ -92,6 +92,17 @@ const ID_TRAY_TALK: usize = 301;
 const ID_TRAY_SETTINGS: usize = 302;
 const ID_TRAY_QUIT: usize = 303;
 
+/// Sliding inactivity window for a persistent conversational session
+/// started by a single press of `Ctrl+Shift+Space` or `"wake up"`.
+const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+/// Cooldowns between consecutive listening cycles so terminal events never
+/// spin-loop the microphone or reasoning engine.
+const POST_COMPLETE_COOLDOWN: Duration = Duration::from_millis(600);
+const POST_ERROR_COOLDOWN: Duration = Duration::from_secs(3);
+const POST_IDLE_COOLDOWN: Duration = Duration::from_millis(1200);
+/// End the persistent session automatically after this many consecutive failures.
+const MAX_CONSECUTIVE_FAILURES: u8 = 2;
+
 const TIMER_TALK: usize = 1;
 const TIMER_COUNTDOWN: usize = 2;
 const TIMER_ARROW_HIDE: usize = 3;
@@ -177,6 +188,12 @@ struct Ui {
     streaming: super::streaming::StreamWorker,
     voice_test: VoiceTest,
     auto_paused: bool,
+    /// When `Some(deadline)`, ARGUS keeps a persistent conversational session
+    /// open and automatically re-arms listening after each completed task
+    /// until the deadline expires or the user ends the session.
+    session_until: Option<Instant>,
+    /// Bounded circuit breaker: pauses the persistent session after repeated failures.
+    consecutive_failures: u8,
     listen_after: Instant,
     speech_pending: usize,
     voice_pointer: voice::Pointer,
@@ -1287,19 +1304,54 @@ fn fail_request(ui: &mut Ui, error: String) {
     ui.queue.clear();
     abort_request(ui);
     ui.fsm.transition(ui.active_req, AgentState::Failed, Some(&error));
-    diagnostic_event(ui, json!({"event":"error", "message":error}));
+    note_failure(ui);
+    diagnostic_event(
+        ui,
+        json!({"event":"error", "message":error, "consecutive_failures": ui.consecutive_failures}),
+    );
     set_status(ui, &error, ArrowTone::Error, Some(3600));
     push_log(ui, format!("Error: {error}"));
 }
 
+fn schedule_listen_cooldown(ui: &mut Ui, cooldown: Duration) {
+    let target = Instant::now() + cooldown;
+    if target > ui.listen_after {
+        ui.listen_after = target;
+    }
+}
+
+fn note_failure(ui: &mut Ui) {
+    ui.consecutive_failures = ui.consecutive_failures.saturating_add(1);
+    schedule_listen_cooldown(ui, POST_ERROR_COOLDOWN);
+    if ui.consecutive_failures >= MAX_CONSECUTIVE_FAILURES && ui.session_until.is_some() {
+        end_session(ui);
+        push_log(
+            ui,
+            "Session paused after repeated errors — press Ctrl+Shift+Space to resume.".to_string(),
+        );
+    }
+}
+
 fn complete_request(ui: &mut Ui, label: &str) {
+    ui.consecutive_failures = 0;
+    schedule_listen_cooldown(ui, POST_COMPLETE_COOLDOWN);
     ui.fsm.transition(ui.active_req, AgentState::Completed, Some(label));
     diagnostic_event(ui, json!({"event":"completed", "result":label}));
     set_status(ui, label, ArrowTone::Idle, Some(1600));
 }
 
-fn toggle_talk(ui: &mut Ui) {
+fn arm_session(ui: &mut Ui) {
     ui.auto_paused = false;
+    ui.consecutive_failures = 0;
+    ui.session_until = Some(Instant::now() + SESSION_IDLE_TIMEOUT);
+}
+
+fn end_session(ui: &mut Ui) {
+    ui.session_until = None;
+}
+
+fn toggle_talk(ui: &mut Ui) {
+    arm_session(ui);
     if matches!(ui.voice_test, VoiceTest::Wake | VoiceTest::HandsFree) && ui.talking.is_some() {
         start_voice(ui, VoiceTest::Command, false);
     } else if ui.talking.is_some() {
@@ -1630,6 +1682,9 @@ fn voice_update(ui: &mut Ui, event: Value) {
         "recording_started" => {
             let (label, tone) = match ui.voice_test {
                 VoiceTest::Wake => ("Listening for Argus wake up…", ArrowTone::Idle),
+                VoiceTest::HandsFree if ui.session_until.is_some() => {
+                    ("Listening for next command…", ArrowTone::Listening)
+                }
                 VoiceTest::HandsFree if ui.settings.listen_mode == "wake" => {
                     ("Ready for your command", ArrowTone::Listening)
                 }
@@ -1669,6 +1724,7 @@ fn voice_update(ui: &mut Ui, event: Value) {
         "listen_idle" => {
             cancel_talk(ui);
             complete_request(ui, "Listening cycle ended");
+            schedule_listen_cooldown(ui, POST_IDLE_COOLDOWN);
         }
         "playback_started" => {
             ui.voice_event["playing"] = json!(true);
@@ -1690,7 +1746,11 @@ fn voice_update(ui: &mut Ui, event: Value) {
             let text = event["text"].as_str().unwrap_or("");
             if crate::voice_capture::empty_transcript(text) {
                 complete_request(ui, "Ready");
+                schedule_listen_cooldown(ui, POST_IDLE_COOLDOWN);
                 return;
+            }
+            if ui.session_until.is_some() {
+                ui.session_until = Some(Instant::now() + SESSION_IDLE_TIMEOUT);
             }
             ui.fsm.set_command(ui.active_req, text);
             push_log(ui, format!("Heard: {text}"));
@@ -2297,6 +2357,15 @@ fn run_fast_action(ui: &mut Ui, action: jarvis::FastAction) {
         ActionKind::CloseActive
         | ActionKind::NewTab
         | ActionKind::CloseTab
+        | ActionKind::NextTab
+        | ActionKind::PrevTab
+        | ActionKind::RestoreTab
+        | ActionKind::BrowserBack
+        | ActionKind::BrowserForward
+        | ActionKind::BrowserRefresh
+        | ActionKind::ScrollUp
+        | ActionKind::ScrollDown
+        | ActionKind::EditShortcut(_)
         | ActionKind::Write
         | ActionKind::MinimizeActive
         | ActionKind::MaximizeActive
@@ -2305,21 +2374,28 @@ fn run_fast_action(ui: &mut Ui, action: jarvis::FastAction) {
         _ => None,
     };
     // Bind before asking. A change of foreground during the prompt must
-    // never redirect an approved close to a different app.
+    // never redirect an approved action to a different app.
+    // Routine window/tab closes and ordinary prose in Notepad run without
+    // modal ARGUS prompts (native Save changes dialogs are still respected).
+    // Turbo mode skips non-secret local confirmations; actual secret literals
+    // still ask even in Notepad.
+    let needs_confirm = if let Some(t) = &target {
+        match action.kind {
+            ActionKind::Write => jarvis::literal_needs_approval_for_target(&t.exe, &action.target),
+            ActionKind::CloseActive | ActionKind::CloseTab => false,
+            _ => false,
+        }
+    } else {
+        false
+    };
     let approval = if let Some(t) = &target
-        && (matches!(action.kind, ActionKind::CloseActive | ActionKind::CloseTab)
-            || action.kind == ActionKind::Write && jarvis::literal_needs_approval(&action.target))
+        && needs_confirm
     {
         let (reply, answer) = mpsc::channel();
         let summary = if action.kind == ActionKind::Write {
-            "Type potentially sensitive text into the selected Notepad document?".into()
-        } else if action.kind == ActionKind::CloseTab {
-            format!(
-                "Close the active {} tab? Closing the last tab can close the window.",
-                t.exe
-            )
+            format!("Type text that looks like a secret/credential into {}?", t.exe)
         } else {
-            format!("Close the {} window? Unsaved work may be affected.", t.exe)
+            format!("Confirm action on {}?", t.exe)
         };
         ui.fsm
             .set_deadline(Duration::from_secs(18), "Action confirmation expired");
@@ -2340,6 +2416,15 @@ fn run_fast_action(ui: &mut Ui, action: jarvis::FastAction) {
             | ActionKind::CloseActive
             | ActionKind::NewTab
             | ActionKind::CloseTab
+            | ActionKind::NextTab
+            | ActionKind::PrevTab
+            | ActionKind::RestoreTab
+            | ActionKind::BrowserBack
+            | ActionKind::BrowserForward
+            | ActionKind::BrowserRefresh
+            | ActionKind::ScrollUp
+            | ActionKind::ScrollDown
+            | ActionKind::EditShortcut(_)
             | ActionKind::Write
             | ActionKind::SwitchWindow => {
                 let result = (|| {
@@ -2644,6 +2729,10 @@ fn drain_fast_events(ui: &mut Ui) {
                 }
                 if final_state == AgentState::Failed {
                     ui.queue.clear();
+                    note_failure(ui);
+                } else {
+                    ui.consecutive_failures = 0;
+                    schedule_listen_cooldown(ui, POST_COMPLETE_COOLDOWN);
                 }
                 diagnostic_event(ui, json!({"event":final_state.as_str(),"result":label,"message":log}));
                 set_status(ui, &label, tone, Some(hide_after_ms));
@@ -2672,11 +2761,17 @@ fn drain_fast_events(ui: &mut Ui) {
                 if !ui.fsm.transition(req_id, state, Some(&label)) {
                     continue;
                 }
-                if state == AgentState::Failed
-                    || matches!(label.as_str(), "Close cancelled" | "Typing cancelled")
+                if state == AgentState::Failed {
+                    ui.queue.clear();
+                    note_failure(ui);
+                } else if matches!(label.as_str(), "Close cancelled" | "Typing cancelled")
                     || label.starts_with("Notepad is waiting")
                 {
                     ui.queue.clear();
+                    schedule_listen_cooldown(ui, POST_COMPLETE_COOLDOWN);
+                } else {
+                    ui.consecutive_failures = 0;
+                    schedule_listen_cooldown(ui, POST_COMPLETE_COOLDOWN);
                 }
                 diagnostic_event(ui, json!({"event":state.as_str(), "result":label, "message":log}));
                 set_status(ui, &label, tone, Some(hide_after_ms));
@@ -2688,6 +2783,7 @@ fn drain_fast_events(ui: &mut Ui) {
 
 fn stop_request(ui: &mut Ui) {
     ui.auto_paused = true;
+    end_session(ui);
     ui.queue.clear();
     abort_request(ui);
     let _ = ui.worker.send(ToWorker::Stop);
@@ -2814,7 +2910,7 @@ fn lifecycle(ui: &mut Ui, command: jarvis::ListeningCommand) {
     use jarvis::ListeningCommand::*;
     match command {
         Listen => {
-            ui.auto_paused = false;
+            arm_session(ui);
             start_voice(ui, VoiceTest::Command, false);
         }
         Silence => {
@@ -2829,10 +2925,23 @@ fn lifecycle(ui: &mut Ui, command: jarvis::ListeningCommand) {
                 sync_server(ui);
             }
         }
-        Stop | Sleep => {
+        CancelTask => {
+            // Cancel only the active task while keeping the conversational session alive.
+            ui.queue.clear();
+            abort_request(ui);
+            let _ = ui.worker.send(ToWorker::Stop);
+            diagnostic_event(ui, json!({"event":"cancelled", "scope":"task"}));
+            draw_ink(ui, app::Ink::Clear);
+            ui.active_req = ui.fsm.cancel(Some("Task cancelled"));
+            arm_session(ui);
+            set_status(ui, "Task cancelled — listening", ArrowTone::Idle, Some(1200));
+        }
+        Stop | Sleep | EndSession => {
             stop_request(ui);
             if command == Sleep {
                 set_status(ui, "Listening paused", ArrowTone::Idle, Some(1200));
+            } else if command == EndSession {
+                set_status(ui, "Session ended", ArrowTone::Idle, Some(1200));
             }
         }
     }
@@ -3273,13 +3382,23 @@ extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                         run_queued(ui);
                     } else if ui.settings.voice_enabled
                         && !ui.auto_paused
+                        && ui.talking.is_none()
                         && ui.speech_pending == 0
                         && Instant::now() >= ui.listen_after
                     {
-                        match ui.settings.listen_mode.as_str() {
-                            "wake" => start_voice(ui, VoiceTest::Wake, false),
-                            "continuous" => start_voice(ui, VoiceTest::HandsFree, false),
-                            _ => {}
+                        if let Some(deadline) = ui.session_until {
+                            if Instant::now() >= deadline {
+                                end_session(ui);
+                                set_status(ui, "Standby", ArrowTone::Idle, Some(900));
+                            } else {
+                                start_voice(ui, VoiceTest::HandsFree, false);
+                            }
+                        } else {
+                            match ui.settings.listen_mode.as_str() {
+                                "wake" => start_voice(ui, VoiceTest::Wake, false),
+                                "continuous" => start_voice(ui, VoiceTest::HandsFree, false),
+                                _ => {}
+                            }
                         }
                     }
                 }),
@@ -3820,6 +3939,8 @@ fn run_inner() -> Result<(), String> {
             streaming,
             voice_test: VoiceTest::Command,
             auto_paused: false,
+            session_until: None,
+            consecutive_failures: 0,
             listen_after: Instant::now(),
             speech_pending: 0,
             voice_pointer: None,

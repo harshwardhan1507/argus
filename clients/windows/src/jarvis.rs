@@ -21,6 +21,15 @@ pub enum ActionKind {
     RestoreActive,
     NewTab,
     CloseTab,
+    NextTab,
+    PrevTab,
+    RestoreTab,
+    BrowserBack,
+    BrowserForward,
+    BrowserRefresh,
+    ScrollUp,
+    ScrollDown,
+    EditShortcut(EditCommand),
     Write,
     /// Close the currently focused user window.
     CloseActive,
@@ -39,6 +48,17 @@ pub enum MediaCommand {
     Pause,
     Next,
     Previous,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditCommand {
+    SelectAll,
+    Copy,
+    Paste,
+    Cut,
+    Undo,
+    Redo,
+    NewLine,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,6 +94,10 @@ fn strip_prefix_polite(input: &str) -> String {
             "hey freefall",
             "freefall,",
             "freefall",
+            "okay",
+            "ok",
+            "hey",
+            "now",
             "please",
             "can you",
             "could you",
@@ -277,6 +301,8 @@ fn url_encode_query(q: &str) -> String {
 pub enum ListeningCommand {
     Listen,
     Sleep,
+    EndSession,
+    CancelTask,
     Stop,
     Silence,
 }
@@ -287,6 +313,8 @@ pub fn listening_command(input: &str) -> Option<ListeningCommand> {
     match strip_prefix_polite(input).to_ascii_lowercase().as_str() {
         "start listening" | "wake up" | "wake up argus" | "hey argus" => Some(Listen),
         "stop listening" | "go to sleep" | "sleep" => Some(Sleep),
+        "end session" | "stop session" | "close session" | "goodbye" | "bye argus" | "bye" => Some(EndSession),
+        "cancel current task" | "cancel task" | "never mind" | "nevermind" => Some(CancelTask),
         "stop" | "stop stop" | "cancel" | "stop please" => Some(Stop),
         "stop speaking" | "stop talking" | "be quiet" => Some(Silence),
         _ => None,
@@ -318,6 +346,47 @@ pub fn literal_needs_approval(text: &str) -> bool {
     }) || ["log in", "sign in", "api key", "credit card"]
         .iter()
         .any(|term| text.contains(term))
+}
+
+/// Detect high-confidence literal secret prefixes (not ordinary English words).
+/// Used so drafting prose like "write an article about passwords" in Notepad
+/// never triggers a false confirmation, while pasting an actual API token still asks.
+pub fn looks_like_secret_literal(text: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "sk-",
+        "sk_live_",
+        "sk_test_",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "github_pat_",
+        "akia",
+        "aiza",
+        "xoxb-",
+        "xoxp-",
+        "nvapi-",
+        "gsk_",
+    ];
+    text.split_whitespace().any(|tok| {
+        let trimmed = tok.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | '.' | ';' | ':' | '(' | ')'));
+        if trimmed.len() < 20 {
+            return false;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        PREFIXES.iter().any(|p| lower.starts_with(p))
+    })
+}
+
+/// Context-aware approval check for literal text insertion.
+/// Ordinary prose typed into a verified non-password Notepad document cannot
+/// send messages, delete files, or submit credentials, so keyword-based checks
+/// only apply to non-Notepad/unknown targets.
+pub fn literal_needs_approval_for_target(exe: &str, text: &str) -> bool {
+    if exe.eq_ignore_ascii_case("notepad") {
+        return looks_like_secret_literal(text);
+    }
+    literal_needs_approval(text)
 }
 
 pub fn incomplete_division(input: &str) -> bool {
@@ -412,6 +481,11 @@ pub fn match_fast(text: &str) -> Option<FastAction> {
             None if !lower.contains(" in ") && !lower.contains(" into ") => raw_rest,
             None => return None,
         };
+        let target_text = target_text
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or(target_text)
+            .trim();
         if !target_text.is_empty() {
             let mut action = local("Writing in Notepad…", ActionKind::Write);
             action.target = target_text.to_owned();
@@ -421,7 +495,7 @@ pub fn match_fast(text: &str) -> Option<FastAction> {
         }
     }
 
-    // Deterministic window management actions (English + Hinglish).
+    // Deterministic window, tab, browser navigation, and editing actions (English + Hinglish).
     match lower.as_str() {
         "restore"
         | "restore window"
@@ -438,6 +512,62 @@ pub fn match_fast(text: &str) -> Option<FastAction> {
         }
         "close tab" | "close the tab" | "close this tab" | "close current tab" | "close the current tab" => {
             return Some(local("Closing tab…", ActionKind::CloseTab));
+        }
+        "next tab" | "switch to next tab" | "go to next tab" => {
+            return Some(local("Switching to next tab…", ActionKind::NextTab));
+        }
+        "previous tab" | "prev tab" | "switch to previous tab" | "go to previous tab" | "last tab" => {
+            return Some(local("Switching to previous tab…", ActionKind::PrevTab));
+        }
+        "restore tab"
+        | "reopen tab"
+        | "reopen closed tab"
+        | "reopen the closed tab"
+        | "restore closed tab"
+        | "undo close tab" => {
+            return Some(local("Restoring closed tab…", ActionKind::RestoreTab));
+        }
+        "go back" | "navigate back" | "back" | "previous page" => {
+            return Some(local("Going back…", ActionKind::BrowserBack));
+        }
+        "go forward" | "navigate forward" | "forward" | "next page" => {
+            return Some(local("Going forward…", ActionKind::BrowserForward));
+        }
+        "refresh" | "refresh page" | "refresh the page" | "reload" | "reload page" | "reload the page" => {
+            return Some(local("Refreshing page…", ActionKind::BrowserRefresh));
+        }
+        "scroll down" | "page down" => {
+            return Some(local("Scrolling down…", ActionKind::ScrollDown));
+        }
+        "scroll up" | "page up" => {
+            return Some(local("Scrolling up…", ActionKind::ScrollUp));
+        }
+        "select all" | "select everything" => {
+            return Some(local(
+                "Selecting all…",
+                ActionKind::EditShortcut(EditCommand::SelectAll),
+            ));
+        }
+        "copy" | "copy that" | "copy this" | "copy selection" => {
+            return Some(local("Copying…", ActionKind::EditShortcut(EditCommand::Copy)));
+        }
+        "paste" | "paste here" | "paste it" | "paste that" => {
+            return Some(local("Pasting…", ActionKind::EditShortcut(EditCommand::Paste)));
+        }
+        "cut" | "cut that" | "cut this" | "cut selection" => {
+            return Some(local("Cutting…", ActionKind::EditShortcut(EditCommand::Cut)));
+        }
+        "undo" | "undo that" => {
+            return Some(local("Undoing…", ActionKind::EditShortcut(EditCommand::Undo)));
+        }
+        "redo" | "redo that" => {
+            return Some(local("Redoing…", ActionKind::EditShortcut(EditCommand::Redo)));
+        }
+        "new line" | "insert new line" | "newline" | "press enter" | "hit enter" => {
+            return Some(local(
+                "Inserting new line…",
+                ActionKind::EditShortcut(EditCommand::NewLine),
+            ));
         }
         "minimize"
         | "minimize window"
@@ -1464,5 +1594,113 @@ mod tests {
         assert!(match_fast("take me to youtube and mute").is_none());
         assert!(match_fast("minimize then open chrome").is_none());
         assert!(literal_needs_approval("please send this token"));
+    }
+
+    #[test]
+    fn overhaul_false_positives_and_browser_editing_actions() {
+        use ActionKind::*;
+
+        // Ordinary prose in verified non-password Notepad must NOT trigger keyword false positives.
+        for (cmd, expected_text) in [
+            (
+                "write \"Please send me the notes\" in notepad",
+                "Please send me the notes",
+            ),
+            ("write login page design in notepad", "login page design"),
+            ("write bhej do in notepad", "bhej do"),
+            ("write password guidelines in notepad", "password guidelines"),
+            ("write API tokens in notepad", "API tokens"),
+        ] {
+            let act = match_fast(cmd).unwrap_or_else(|| panic!("missed: {cmd}"));
+            assert_eq!(act.kind, Write, "{cmd}");
+            assert_eq!(act.target, expected_text, "{cmd}");
+            assert!(
+                !literal_needs_approval_for_target("notepad", &act.target),
+                "false positive on notepad literal: {cmd}"
+            );
+        }
+        // Creative/essay prompts still route to the AI brain instead of typing literally.
+        assert!(match_fast("write about passwords").is_none());
+        assert!(match_fast("write an article about passwords").is_none());
+
+        // Non-Notepad targets still apply keyword approval checks.
+        assert!(literal_needs_approval_for_target("chrome", "please send this token"));
+        assert!(literal_needs_approval_for_target("unknown", "delete everything"));
+
+        // High-confidence secret literals STILL ask even in Notepad.
+        assert!(literal_needs_approval_for_target(
+            "notepad",
+            "sk-1234567890abcdefghijklmnop"
+        ));
+        assert!(literal_needs_approval_for_target(
+            "notepad",
+            "ghp_1234567890abcdefghijklmnopqrstuv"
+        ));
+        assert!(literal_needs_approval_for_target(
+            "notepad",
+            "nvapi-1234567890abcdefghijklmnop"
+        ));
+
+        // Search queries containing sensitive words route cleanly to Google/YouTube URLs.
+        assert_eq!(
+            match_fast("search google for how to delete a Git branch")
+                .unwrap()
+                .target,
+            "https://www.google.com/search?q=how+to+delete+a+Git+branch"
+        );
+        assert_eq!(
+            match_fast("search youtube for how to buy a laptop").unwrap().target,
+            "https://www.youtube.com/results?search_query=how+to+buy+a+laptop"
+        );
+
+        // Browser tab switching, restore, navigation, and scrolling.
+        for (cmd, expected) in [
+            ("next tab", NextTab),
+            ("switch to next tab", NextTab),
+            ("previous tab", PrevTab),
+            ("prev tab", PrevTab),
+            ("restore closed tab", RestoreTab),
+            ("reopen closed tab", RestoreTab),
+            ("go back", BrowserBack),
+            ("go forward", BrowserForward),
+            ("refresh page", BrowserRefresh),
+            ("reload", BrowserRefresh),
+            ("scroll down", ScrollDown),
+            ("scroll up", ScrollUp),
+        ] {
+            assert_eq!(match_fast(cmd).unwrap().kind, expected, "{cmd}");
+        }
+
+        // Ordinary editing shortcuts.
+        for (cmd, expected) in [
+            ("select all", EditShortcut(EditCommand::SelectAll)),
+            ("copy", EditShortcut(EditCommand::Copy)),
+            ("paste", EditShortcut(EditCommand::Paste)),
+            ("cut", EditShortcut(EditCommand::Cut)),
+            ("undo", EditShortcut(EditCommand::Undo)),
+            ("redo", EditShortcut(EditCommand::Redo)),
+            ("new line", EditShortcut(EditCommand::NewLine)),
+            ("press enter", EditShortcut(EditCommand::NewLine)),
+        ] {
+            assert_eq!(match_fast(cmd).unwrap().kind, expected, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn phase2_lifecycle_commands_distinguish_task_cancel_from_session_end() {
+        use ListeningCommand::*;
+        assert_eq!(listening_command("cancel current task"), Some(CancelTask));
+        assert_eq!(listening_command("cancel task"), Some(CancelTask));
+        assert_eq!(listening_command("never mind"), Some(CancelTask));
+        assert_eq!(listening_command("end session"), Some(EndSession));
+        assert_eq!(listening_command("stop session"), Some(EndSession));
+        assert_eq!(listening_command("goodbye"), Some(EndSession));
+        assert_eq!(listening_command("bye argus"), Some(EndSession));
+        assert_eq!(listening_command("stop listening"), Some(Sleep));
+        assert_eq!(listening_command("go to sleep"), Some(Sleep));
+        assert_eq!(listening_command("wake up"), Some(Listen));
+        assert_eq!(listening_command("stop speaking"), Some(Silence));
+        assert_eq!(listening_command("stop"), Some(Stop));
+        assert_eq!(listening_command("open chrome"), None);
     }
 }
