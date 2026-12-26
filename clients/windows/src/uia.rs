@@ -105,6 +105,74 @@ pub fn is_dialog(e: &UiaElement) -> bool {
 /// Longest field value put in an element table.
 pub const MAX_VALUE_CHARS: usize = 200;
 
+/// Control types representing editable text surfaces where a direct child
+/// exposing an explicit non-password `IsPassword = false` can resolve an
+/// unreadable wrapper element (e.g. Windows 11 WinUI Notepad `Document`,
+/// standard `Edit`, `RichEdit`, Chrome/Edge search boxes).
+pub fn is_editable_control_type(control_type: i32) -> bool {
+    matches!(control_type, control::EDIT | control::DOCUMENT | control::COMBO_BOX)
+}
+
+/// Whether a UIA class name identifies a password or credential control
+/// regardless of `IsPassword`.
+pub fn is_password_class_name(class_name: &str) -> bool {
+    let lower = class_name.to_ascii_lowercase();
+    lower.contains("password") || lower.contains("credential")
+}
+
+/// Resolve an element's `is_password` flag from optional UIA reads, failing
+/// closed (`true`) whenever the state is unknown or potentially secret.
+///
+/// Precedence:
+/// 1. Password/credential class name on the element -> `true`.
+/// 2. Explicit `cached` `IsPassword` value -> that boolean.
+/// 3. Explicit `current` `IsPassword` fallback value -> that boolean.
+/// 4. When both `cached` and `current` are unreadable (`None`):
+///    - Never infer `false` for a dialog/modal element.
+///    - Check `direct_children` (`(control_type, class_name, is_password)`):
+///      if any child is a password/credential class, reports `Some(true)`, or
+///      is an editable control with unreadable `None` -> `true`.
+///      Otherwise, if at least one direct editable child explicitly reports
+///      `Some(false)` -> `false`.
+///    - Otherwise fail closed -> `true`.
+pub fn resolve_is_password(
+    cached: Option<bool>,
+    current: Option<bool>,
+    class_name: &str,
+    is_dialog: bool,
+    direct_children: &[(i32, &str, Option<bool>)],
+) -> bool {
+    if is_password_class_name(class_name) {
+        return true;
+    }
+    if let Some(v) = cached {
+        return v;
+    }
+    if let Some(v) = current {
+        return v;
+    }
+    if is_dialog {
+        return true;
+    }
+    let mut saw_plain_editable = false;
+    for &(child_type, child_class, child_pw) in direct_children {
+        if is_password_class_name(child_class) {
+            return true;
+        }
+        match child_pw {
+            Some(true) => return true,
+            Some(false) if is_editable_control_type(child_type) => {
+                saw_plain_editable = true;
+            }
+            None if is_editable_control_type(child_type) => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    !saw_plain_editable
+}
+
 /// Is the value of this element read for the table? Text fields and combo
 /// boxes only, never a password field, never anything under one.
 pub fn reads_value(control_type: i32, is_password: bool, under_password: bool) -> bool {
@@ -1019,5 +1087,93 @@ mod tests {
         assert_eq!(find_numbered(&numbered, 2).unwrap().element_id, "b2");
         assert_eq!(find_numbered(&numbered, 3), None);
         assert_eq!(find_numbered(&[], 1), None);
+    }
+
+    #[test]
+    fn resolve_is_password_trusts_explicit_uia_and_fails_closed() {
+        // Explicit cached or live UIA values are honored.
+        assert!(!resolve_is_password(Some(false), None, "Edit", false, &[]));
+        assert!(!resolve_is_password(Some(false), None, "RichEditD2DPT", false, &[]));
+        assert!(resolve_is_password(Some(true), None, "Edit", false, &[]));
+        assert!(!resolve_is_password(None, Some(false), "RichEditD2DPT", false, &[]));
+        assert!(resolve_is_password(None, Some(true), "Edit", false, &[]));
+
+        // Password/credential class names always stay true even if IsPassword says false.
+        assert!(resolve_is_password(Some(false), None, "PasswordBox", false, &[]));
+        assert!(resolve_is_password(None, Some(false), "CredentialDialog", false, &[]));
+
+        // Unreadable element with no plain editable child fails closed.
+        assert!(resolve_is_password(None, None, "Edit", false, &[]));
+        assert!(resolve_is_password(
+            None,
+            None,
+            "Pane",
+            false,
+            &[(control::BUTTON, "Button", Some(false))]
+        ));
+
+        // Ordinary wrapper with unreadable IsPassword resolves false when its
+        // direct editable child (Notepad Document, Edit, ComboBox) reports false.
+        assert!(!resolve_is_password(
+            None,
+            None,
+            "NotepadTextBox",
+            false,
+            &[(control::DOCUMENT, "RichEditD2DPT", Some(false))]
+        ));
+        assert!(!resolve_is_password(
+            None,
+            None,
+            "Chrome_WidgetWin_1",
+            false,
+            &[(control::EDIT, "Edit", Some(false))]
+        ));
+        assert!(!resolve_is_password(
+            None,
+            None,
+            "SearchHost",
+            false,
+            &[(control::COMBO_BOX, "ComboBox", Some(false))]
+        ));
+
+        // Safety: dialog, password child, password-class child, or unreadable
+        // editable child all force fail-closed true.
+        assert!(resolve_is_password(
+            None,
+            None,
+            "NotepadTextBox",
+            true,
+            &[(control::DOCUMENT, "RichEditD2DPT", Some(false))]
+        ));
+        assert!(resolve_is_password(
+            None,
+            None,
+            "Form",
+            false,
+            &[
+                (control::EDIT, "Edit", Some(false)),
+                (control::EDIT, "Edit", Some(true)),
+            ]
+        ));
+        assert!(resolve_is_password(
+            None,
+            None,
+            "Form",
+            false,
+            &[
+                (control::EDIT, "Edit", Some(false)),
+                (control::EDIT, "PasswordBox", Some(false)),
+            ]
+        ));
+        assert!(resolve_is_password(
+            None,
+            None,
+            "Form",
+            false,
+            &[
+                (control::DOCUMENT, "RichEditD2DPT", Some(false)),
+                (control::EDIT, "Edit", None),
+            ]
+        ));
     }
 }

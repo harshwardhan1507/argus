@@ -68,6 +68,39 @@ unsafe fn cached_bool(e: &IUIAutomationElement, id: i32) -> bool {
         .unwrap_or(false)
 }
 
+/// Cached control type with a live fallback if the cached read fails.
+unsafe fn read_control_type(e: &IUIAutomationElement) -> i32 {
+    // SAFETY: cached then live property read on an element from this thread's UIA client.
+    unsafe {
+        e.CachedControlType()
+            .or_else(|_| e.CurrentControlType())
+            .map(|c| c.0)
+            .unwrap_or(0)
+    }
+}
+
+/// Cached `IsPassword` with a live fallback if the cached read fails.
+unsafe fn read_is_password_opt(e: &IUIAutomationElement) -> Option<bool> {
+    // SAFETY: cached then live property read on an element from this thread's UIA client.
+    unsafe {
+        e.CachedIsPassword()
+            .or_else(|_| e.CurrentIsPassword())
+            .map(|b| b.as_bool())
+            .ok()
+    }
+}
+
+/// Cached class name with a live fallback if the cached read fails.
+unsafe fn read_class_name(e: &IUIAutomationElement) -> String {
+    // SAFETY: cached then live property read on an element from this thread's UIA client.
+    unsafe {
+        e.CachedClassName()
+            .or_else(|_| e.CurrentClassName())
+            .map(|s| String::from_utf16_lossy(&s))
+            .unwrap_or_default()
+    }
+}
+
 pub struct WinAx {
     /// Background mode (#747): focus-stealing UIA actions are refused.
     background: bool,
@@ -116,8 +149,48 @@ impl WinAx {
     fn read(&mut self, e: &IUIAutomationElement, under_password: bool, depth: usize) -> Result<UiaElement, String> {
         // SAFETY: cached reads on an element from this thread's UIA client.
         unsafe {
-            let control_type = e.CachedControlType().map(|c| c.0).unwrap_or(0); // unknown: "group", never listed as a control
-            let is_password = e.CachedIsPassword().map(|b| b.as_bool()).unwrap_or(true); // unknown: treat as secret
+            let control_type = read_control_type(e); // unknown: "group", never listed as a control
+            let class_name = e
+                .CachedClassName()
+                .map(|s| String::from_utf16_lossy(&s))
+                .unwrap_or_default();
+            let is_dialog = cached_bool(e, property::IS_DIALOG);
+            let is_modal = cached_bool(e, property::WINDOW_IS_MODAL);
+            let is_dialog_like =
+                is_dialog || is_modal || (control_type == uia::control::WINDOW && class_name == uia::DIALOG_CLASS);
+            let cached_pw = e.CachedIsPassword().map(|b| b.as_bool()).ok();
+            let current_pw = if cached_pw.is_none() && !uia::is_password_class_name(&class_name) {
+                e.CurrentIsPassword().map(|b| b.as_bool()).ok()
+            } else {
+                None
+            };
+            let direct_children_pw: Vec<(i32, String, Option<bool>)> = if cached_pw.is_none()
+                && current_pw.is_none()
+                && !is_dialog_like
+                && !uia::is_password_class_name(&class_name)
+            {
+                e.GetCachedChildren()
+                    .ok()
+                    .map(|children| {
+                        let n = children.Length().unwrap_or(0);
+                        let mut v = Vec::with_capacity(n.max(0) as usize);
+                        for i in 0..n {
+                            if let Ok(c) = children.GetElement(i) {
+                                v.push((read_control_type(&c), read_class_name(&c), read_is_password_opt(&c)));
+                            }
+                        }
+                        v
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let direct_refs: Vec<(i32, &str, Option<bool>)> = direct_children_pw
+                .iter()
+                .map(|(ct, cls, cpw)| (*ct, cls.as_str(), *cpw))
+                .collect();
+            let is_password =
+                uia::resolve_is_password(cached_pw, current_pw, &class_name, is_dialog_like, &direct_refs);
             let r = e.CachedBoundingRectangle().unwrap_or_default();
             let mut out = UiaElement {
                 handle: self.store.len(),
@@ -136,12 +209,9 @@ impl WinAx {
                 has_keyboard_focus: e.CachedHasKeyboardFocus().map(|b| b.as_bool()).unwrap_or(false),
                 native_window: e.CachedNativeWindowHandle().map(|h| h.0 as isize).unwrap_or(0),
                 process_id: e.CachedProcessId().unwrap_or(0) as u32,
-                class_name: e
-                    .CachedClassName()
-                    .map(|s| String::from_utf16_lossy(&s))
-                    .unwrap_or_default(),
-                is_dialog: cached_bool(e, property::IS_DIALOG),
-                is_modal: cached_bool(e, property::WINDOW_IS_MODAL),
+                class_name,
+                is_dialog,
+                is_modal,
                 // Screen rect for now; mapped to frame pixels by `tree`.
                 rect: [
                     r.left as i64,
