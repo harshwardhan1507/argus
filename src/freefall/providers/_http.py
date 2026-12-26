@@ -210,6 +210,7 @@ async def sse_json(
     base_url: str = "",
     model_spec: str = "",
     last: Callable[[dict[str, Any]], bool] | None = None,
+    require_done: bool = False,
 ) -> AsyncIterator[dict[str, Any]]:
     """POST `payload` and yield each SSE `data:` JSON object as it arrives.
     `model_spec` ("ollama:qwen2.5vl:7b") is named when the server answers 404.
@@ -264,6 +265,10 @@ async def sse_json(
                     yield event
                     return
                 yield event
+        if require_done:
+            # A close-delimited response can end cleanly at the HTTP layer
+            # even if the upstream stream broke halfway through an answer.
+            raise ProviderError("Stream ended before [DONE]", status=503)
     finally:
         if not handed_off:
             await resp.aclose()

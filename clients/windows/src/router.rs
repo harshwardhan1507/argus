@@ -30,6 +30,7 @@ pub(crate) fn fast_model_spec(value: &str) -> bool {
     })
 }
 
+#[cfg(test)]
 pub(crate) fn remote<'a>(text: &str, primary: &'a str, fast: &'a str) -> RemoteRoute<'a> {
     remote_with_images(text, primary, fast, false)
 }
@@ -69,9 +70,124 @@ pub(crate) fn remote_with_images<'a>(text: &str, primary: &'a str, fast: &'a str
     default
 }
 
+/// True when `text` is a short self-contained knowledge question that does NOT
+/// reference the screen, UI elements, or local desktop actions — so it can be
+/// answered directly over text-only HTTPS in ~0.4–1.0s with zero screenshot
+/// upload tokens and zero screen-screening 503s.
+pub(crate) fn is_text_only_qa(text: &str) -> bool {
+    let mut t = text.trim().to_ascii_lowercase();
+    loop {
+        let stripped = [
+            "hey argus,",
+            "hey argus",
+            "argus,",
+            "argus",
+            "please",
+            "can you",
+            "could you",
+            "would you",
+            "just",
+        ]
+        .iter()
+        .find(|p| t.starts_with(*p) && t[p.len()..].starts_with([' ', ',', '.']))
+        .copied();
+        let Some(p) = stripped else { break };
+        t = t[p.len()..].trim_start_matches([' ', ',', '.']).to_string();
+    }
+    let t = t.trim_end_matches(['.', '!', '?']).trim();
+    if t.is_empty() || t.len() > 200 || t.contains(['\n', '\r', ';']) {
+        return false;
+    }
+    let starts_qa = [
+        "what ", "what's ", "whats ", "who ", "who's ", "when ", "where ", "why ", "how ", "which ", "explain ",
+        "define ", "tell me ", "give me ",
+    ]
+    .iter()
+    .any(|p| t.starts_with(p));
+    if !starts_qa {
+        return false;
+    }
+    let words: Vec<&str> = t
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let screen_words = [
+        "screen", "window", "this", "that", "here", "click", "open", "close", "type", "write", "button", "tab", "page",
+        "app", "file", "folder", "read", "look", "see", "showing", "cursor", "scroll", "select", "notepad", "chrome",
+        "edge",
+    ];
+    !words.iter().any(|w| screen_words.contains(w))
+}
+
+pub(crate) fn needs_desktop_context(text: &str) -> bool {
+    text.to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|w| {
+            matches!(
+                w,
+                "it" | "this"
+                    | "that"
+                    | "here"
+                    | "there"
+                    | "again"
+                    | "previous"
+                    | "same"
+                    | "current"
+                    | "window"
+                    | "tab"
+                    | "continue"
+                    | "now"
+            )
+        })
+}
+
+pub(crate) fn turn_summary(text: &str, outcome: &str) -> String {
+    use crate::jarvis;
+    let intent = if let Some(action) = jarvis::match_fast(text) {
+        format!("{:?}", action.kind)
+    } else if jarvis::calculate(text).is_some() {
+        "Arithmetic".into()
+    } else if is_text_only_qa(text) {
+        "Question".into()
+    } else {
+        "Desktop".into()
+    };
+    format!("{intent} ({outcome})")
+}
+
+pub(crate) fn desktop_request(text: &str, foreground: Option<&str>, opened: Option<&str>, turns: &[String]) -> String {
+    let recent = turns
+        .iter()
+        .take(5)
+        .rev()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "{text}\n[Desktop context only. Foreground: {}. Last opened app: {}. Prior turns: {}.]",
+        foreground.unwrap_or("unknown"),
+        opened.unwrap_or("unknown"),
+        recent
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_only_qa_skips_screen_questions_and_desktop_commands() {
+        assert!(is_text_only_qa("What is the capital of Japan?"));
+        assert!(is_text_only_qa("Hey Argus, what is the capital of India?"));
+        assert!(is_text_only_qa("who invented Python"));
+        assert!(is_text_only_qa("Explain quantum computing simply"));
+        assert!(is_text_only_qa("What happens when an apple falls?"));
+        assert!(!is_text_only_qa("What is on my screen?"));
+        assert!(!is_text_only_qa("Click this button"));
+        assert!(!is_text_only_qa("Open Notepad"));
+        assert!(!is_text_only_qa("Write 1 2 3 in Notepad"));
+        assert!(!is_text_only_qa("What does this window say?"));
+    }
 
     #[test]
     fn a_configured_fast_model_routes_short_questions_and_single_app_writes() {

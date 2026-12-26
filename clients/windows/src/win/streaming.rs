@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::time::{Duration, Instant};
 
@@ -19,7 +19,7 @@ struct Request {
     cancel: Arc<AtomicBool>,
     report: Arc<Reporter<'static>>,
     result: SyncSender<Result<String, String>>,
-    decoded_speech: Arc<AtomicBool>,
+    stable_frames: Arc<AtomicU64>,
 }
 
 pub(super) struct StreamWorker(SyncSender<Request>);
@@ -28,7 +28,7 @@ pub(super) struct Utterance {
     audio: SyncSender<Input>,
     result: Receiver<Result<String, String>>,
     overrun: bool,
-    decoded_speech: Arc<AtomicBool>,
+    stable_frames: Arc<AtomicU64>,
 }
 
 impl StreamWorker {
@@ -41,7 +41,11 @@ impl StreamWorker {
                 let model = sherpa::Recognizer::load(root.as_deref().ok_or("Local AppData is unavailable")?, provider)?;
                 Ok::<_, String>((provider, model, start.elapsed().as_millis() as u64))
             };
-            let mut model = warm.and_then(|provider| load(provider).ok());
+            let load_preferred = |provider| match load(provider) {
+                Err(_) if provider == sherpa::NEMOTRON => load(sherpa::ZIPFORMER),
+                result => result,
+            };
+            let mut model = warm.and_then(|provider| load_preferred(provider).ok().map(|engine| (provider, engine)));
             let mut wake = None;
             while let Ok(request) = rx.recv() {
                 if request.cancel.load(Ordering::Acquire) {
@@ -59,14 +63,18 @@ impl StreamWorker {
                     }
                     if model
                         .as_ref()
-                        .is_some_and(|(provider, _, _)| *provider != request.provider)
+                        .is_some_and(|(provider, _)| *provider != request.provider)
                     {
                         drop(model.take());
                     }
                     if model.is_none() {
-                        model = Some(load(request.provider)?);
+                        model = Some((request.provider, load_preferred(request.provider)?));
                     }
-                    let (provider, recognizer, init_ms) = model.as_mut().unwrap();
+                    let (_, (provider, recognizer, init_ms)) = model.as_mut().unwrap();
+                    if *provider != request.provider {
+                        (request.report)(json!({"event":"recognition_failed","provider":request.provider,
+                            "message":"Nemotron unavailable. Using local Zipformer."}));
+                    }
                     (request.report)(json!({
                         "event":"recognition_ready", "provider":provider,
                         "stt_init_ms":std::mem::take(init_ms)
@@ -89,7 +97,7 @@ impl StreamWorker {
         // stream. Capture continues so the offline fallback has complete PCM.
         let (audio, input) = mpsc::sync_channel(192);
         let (outcome, result) = mpsc::sync_channel(1);
-        let decoded_speech = Arc::new(AtomicBool::new(false));
+        let stable_frames = Arc::new(AtomicU64::new(0));
         self.0
             .try_send(Request {
                 provider,
@@ -97,14 +105,14 @@ impl StreamWorker {
                 cancel,
                 report,
                 result: outcome,
-                decoded_speech: decoded_speech.clone(),
+                stable_frames: stable_frames.clone(),
             })
             .map_err(|_| "Streaming recognizer is busy or unavailable")?;
         Ok(Utterance {
             audio,
             result,
             overrun: false,
-            decoded_speech,
+            stable_frames,
         })
     }
 }
@@ -117,7 +125,15 @@ impl Clone for StreamWorker {
 
 impl Utterance {
     pub(super) fn heard_speech(&self) -> bool {
-        self.decoded_speech.load(Ordering::Acquire)
+        self.stable_frames.load(Ordering::Acquire) != 0
+    }
+
+    /// Some microphone drivers raise the gain as soon as speech stops.
+    /// Count stable *decoded* audio rather than wall time: a slow decoder,
+    /// a blocked microphone or a queued packet cannot fake an endpoint.
+    pub(super) fn stable_for(&self, endpoint_ms: u32) -> bool {
+        self.stable_frames.load(Ordering::Acquire).saturating_sub(1)
+            >= u64::from(endpoint_ms.max(600)) * u64::from(RATE) / 1000
     }
 
     pub(super) fn push(&mut self, pcm: &[u8]) {
@@ -163,24 +179,35 @@ fn recognize(model: &sherpa::Recognizer, request: &Request) -> Result<String, St
     let mut stream = model.stream()?;
     let started = Instant::now();
     let mut partial = String::new();
-    let mut next_partial = started;
+    let mut last_change = 0u64;
+    let mut decoded = 0u64;
+    let mut next_partial = 0u64;
     while !request.cancel.load(Ordering::Acquire) {
         match request.audio.recv_timeout(Duration::from_millis(50)) {
             Ok(Input::Audio(samples)) => {
                 stream.accept(&samples, RATE);
-                if Instant::now() >= next_partial {
+                decoded += samples.len() as u64;
+                if decoded >= next_partial {
                     let text = stream.text();
+                    if text != partial {
+                        last_change = decoded;
+                    }
                     if !text.is_empty() && text != partial {
                         let mut event = json!({"event":"partial_transcript","text":text});
                         if partial.is_empty() {
                             event["first_partial_ms"] = json!(started.elapsed().as_millis() as u64);
                         }
-                        request.decoded_speech.store(true, Ordering::Release);
                         (request.report)(event);
-                        partial = text;
                     }
-                    next_partial = Instant::now() + Duration::from_millis(120);
+                    partial = text;
+                    next_partial = decoded + u64::from(RATE) / 12;
                 }
+                let stable = if partial.is_empty() {
+                    0
+                } else {
+                    1 + decoded - last_change
+                };
+                request.stable_frames.store(stable, Ordering::Release);
             }
             Ok(Input::End) => return Ok(stream.finish()),
             Err(RecvTimeoutError::Disconnected) => break,
@@ -197,12 +224,16 @@ fn detect_wake(model: &sherpa::WakeModel, request: &Request) -> Result<String, S
             Ok(Input::Audio(samples)) => {
                 if stream.accept(&samples) {
                     (request.report)(json!({"event":"wake_detected"}));
-                    return Ok("Hey JARVIS".into());
+                    return Ok("Argus wake up".into());
                 }
             }
             Ok(Input::End) => {
                 let detected = stream.accept(&[0.0; 9600]);
-                return Ok(if detected { "Hey JARVIS".into() } else { String::new() });
+                return Ok(if detected {
+                    "Argus wake up".into()
+                } else {
+                    String::new()
+                });
             }
             Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {}

@@ -480,7 +480,7 @@ pub fn numbered_controls_from_tree(roots: &[UiaElement]) -> Vec<NumberedControl>
 
 /// Look up a numbered control by its 1-based index. Returns `None` for 0 or
 /// any index not present in `controls`.
-pub fn find_numbered<'a>(controls: &'a [NumberedControl], index: usize) -> Option<&'a NumberedControl> {
+pub fn find_numbered(controls: &[NumberedControl], index: usize) -> Option<&NumberedControl> {
     if index == 0 {
         return None;
     }

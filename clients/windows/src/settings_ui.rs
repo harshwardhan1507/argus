@@ -31,6 +31,7 @@ pub enum UiAction {
     LiveTalk,
     VoiceTest(String),
     Stop,
+    ClearHistory,
 }
 
 pub struct SettingsServer {
@@ -96,7 +97,7 @@ fn snapshot_json(s: &UiSnapshot) -> String {
     hist.push(']');
     let v = &s.settings.visual;
     format!(
-        r#"{{"status":{},"state":{},"talk_keys":{},"talking":{},"mic_level":{:.3},"voice":{},"inputs":{},"history":{},"settings":{{"model":{},"fast_model":{},"live_model":{},"mode":{},"drive_allowed":{},"voice_enabled":{},"control_enabled":{},"speak":{},"private":{},"stt":{},"input_device":{},"output_device":{},"listen_mode":{},"tts_engine":{},"tts_voice":{},"tts_speed":{},"tts_volume":{},"vad_sensitivity":{},"reduce_rumble":{},"endpoint_ms":{},"visual":{{"preset":{},"theme":{},"accent":{},"cursor_scale":{:.2},"cursor_speed":{:.2},"anim_intensity":{:.2},"motion_trail":{},"target_highlight":{},"opacity":{:.2},"sound_effects":{},"reduced_motion":{}}}}}}}"#,
+        r#"{{"status":{},"state":{},"talk_keys":{},"talking":{},"mic_level":{:.3},"voice":{},"inputs":{},"history":{},"settings":{{"model":{},"fast_model":{},"live_model":{},"mode":{},"drive_allowed":{},"voice_enabled":{},"control_enabled":{},"speak":{},"private":{},"stt":{},"input_device":{},"output_device":{},"listen_mode":{},"tts_engine":{},"tts_voice":{},"tts_speed":{},"tts_volume":{},"vad_sensitivity":{},"reduce_rumble":{},"endpoint_ms":{},"isle_theme":{},"smoke_opacity":{},"visual":{{"preset":{},"theme":{},"accent":{},"cursor_scale":{:.2},"cursor_speed":{:.2},"anim_intensity":{:.2},"motion_trail":{},"target_highlight":{},"opacity":{:.2},"sound_effects":{},"reduced_motion":{}}}}}}}"#,
         json_escape(&s.status),
         json_escape(&s.state),
         json_escape(&s.talk_keys),
@@ -125,6 +126,8 @@ fn snapshot_json(s: &UiSnapshot) -> String {
         s.settings.vad_sensitivity,
         s.settings.reduce_rumble,
         s.settings.endpoint_ms,
+        json_escape(&s.settings.isle_theme),
+        s.settings.smoke_opacity,
         json_escape(v.preset.as_str()),
         json_escape(&v.theme),
         json_escape(&v.accent),
@@ -254,7 +257,7 @@ fn handle_conn(
         ("GET", "/settings.html") | ("GET", "/isle") => {
             let html = ISLE_SETTINGS_HTML.replace(
                 "</head>",
-                r#"<style>html,body{background:#09090d!important;color:#fff;color-scheme:dark;margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;}</style></head>"#,
+                r#"<style>html,body{background:#09090d!important;color:#fff;color-scheme:dark;margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;}</style><script defer src="/settings-host.js"></script></head>"#,
             );
             respond(stream, "200 OK", "text/html; charset=utf-8", html.as_bytes())
         }
@@ -283,6 +286,38 @@ fn handle_conn(
             let html = ISLE_DOCK_HTML.replace("</head>", bridge).replace("</body>", script);
             respond(stream, "200 OK", "text/html; charset=utf-8", html.as_bytes())
         }
+        ("GET", "/settings-host.js") => respond(
+            stream,
+            "200 OK",
+            "text/javascript; charset=utf-8",
+            include_bytes!("../ui/settings-host.js"),
+        ),
+        ("GET", "/api/integrations") => {
+            let has = |name: &str| {
+                #[cfg(windows)]
+                if crate::win::app::read_key(name).is_some_and(|v| !v.trim().is_empty()) {
+                    return true;
+                }
+                std::env::var(name).is_ok_and(|v| !v.trim().is_empty())
+            };
+            let installed = |name: &str| {
+                std::env::var_os("PATH").is_some_and(|path| {
+                    std::env::split_paths(&path).any(|dir| {
+                        ["exe", "cmd"]
+                            .iter()
+                            .any(|ext| dir.join(format!("{name}.{ext}")).is_file())
+                    })
+                })
+            };
+            let info = serde_json::json!({
+                "api_keys_configured": {
+                    "nvidia_nim":has("NVIDIA_API_KEY"), "groq":has("GROQ_API_KEY"),
+                    "gemini":has("GEMINI_API_KEY"), "openai":has("OPENAI_API_KEY")
+                },
+                "clis":{"agy":installed("agy"),"claude":installed("claude"),"codex":installed("codex")}
+            });
+            respond(stream, "200 OK", "application/json", info.to_string().as_bytes())
+        }
         ("GET", "/argus-isle.css") => respond(stream, "200 OK", "text/css; charset=utf-8", ISLE_CSS.as_bytes()),
         ("GET", "/api/state") => {
             let json = state.lock().map(|s| snapshot_json(&s)).unwrap_or_else(|_| "{}".into());
@@ -300,9 +335,17 @@ fn handle_conn(
             let mut key = String::new();
             let mut next = state.lock().map(|s| s.settings.clone()).unwrap_or_default();
             for (k, v) in form {
+                if v.contains(['\r', '\n', '\0']) && k != "api_key" {
+                    return respond(
+                        stream,
+                        "400 Bad Request",
+                        "text/plain",
+                        b"Settings must be single-line values",
+                    );
+                }
                 match k.as_str() {
                     "model" if !v.trim().is_empty() => next.model = v.trim().to_string(),
-                    "fast_model" if v.trim().is_empty() || crate::router::gemini_spec(v.trim(), "gemini") => {
+                    "fast_model" if v.trim().is_empty() || crate::router::fast_model_spec(v.trim()) => {
                         next.fast_model = v.trim().to_string();
                     }
                     "live_model" if v.trim().is_empty() || crate::router::gemini_spec(v.trim(), "gemini-live") => {
@@ -320,7 +363,9 @@ fn handle_conn(
                     "tts_volume" => next.tts_volume = v.parse::<u16>().unwrap_or(100).min(100),
                     "reduce_rumble" => next.reduce_rumble = v == "true",
                     "vad_sensitivity" => next.vad_sensitivity = v.parse::<u32>().unwrap_or(65).min(100),
-                    "endpoint_ms" => next.endpoint_ms = v.parse::<u32>().unwrap_or(550).clamp(250, 3000),
+                    "endpoint_ms" => next.endpoint_ms = v.parse::<u32>().unwrap_or(850).clamp(250, 3000),
+                    "isle_theme" if matches!(v.as_str(), "black" | "glass" | "clear") => next.isle_theme = v,
+                    "smoke_opacity" => next.smoke_opacity = v.parse::<u16>().unwrap_or(82).clamp(35, 96),
                     "voice_enabled" => next.voice_enabled = v == "true",
                     "speak" => next.speak = v == "true",
                     "control_enabled" => next.control_enabled = v == "true",
@@ -340,24 +385,32 @@ fn handle_conn(
                     "theme" if matches!(v.as_str(), "dark" | "light" | "system") => next.visual.theme = v,
                     "accent" if v.starts_with('#') && v.len() == 7 => next.visual.accent = v,
                     "cursor_scale" => {
-                        if let Ok(n) = v.parse::<f32>() {
+                        if let Ok(n) = v.parse::<f32>()
+                            && n.is_finite()
+                        {
                             next.visual.cursor_scale = n.clamp(0.6, 1.4);
                         }
                     }
                     "cursor_speed" => {
-                        if let Ok(n) = v.parse::<f32>() {
+                        if let Ok(n) = v.parse::<f32>()
+                            && n.is_finite()
+                        {
                             next.visual.cursor_speed = n.clamp(0.6, 1.8);
                         }
                     }
                     "anim_intensity" => {
-                        if let Ok(n) = v.parse::<f32>() {
+                        if let Ok(n) = v.parse::<f32>()
+                            && n.is_finite()
+                        {
                             next.visual.anim_intensity = n.clamp(0.0, 1.0);
                         }
                     }
                     "motion_trail" => next.visual.motion_trail = v == "true",
                     "target_highlight" => next.visual.target_highlight = v == "true",
                     "opacity" => {
-                        if let Ok(n) = v.parse::<f32>() {
+                        if let Ok(n) = v.parse::<f32>()
+                            && n.is_finite()
+                        {
                             next.visual.opacity = n.clamp(0.55, 1.0);
                         }
                     }
@@ -396,6 +449,10 @@ fn handle_conn(
         }
         ("POST", "/api/live") => {
             cb(UiAction::LiveTalk);
+            respond(stream, "200 OK", "application/json", br#"{"ok":true}"#)
+        }
+        ("POST", "/api/clear-history") => {
+            cb(UiAction::ClearHistory);
             respond(stream, "200 OK", "application/json", br#"{"ok":true}"#)
         }
         ("POST", "/api/stop") => {
@@ -741,7 +798,7 @@ const PAGE_HTML: &str = r##"<!doctype html>
       </div>
       <div class="card">
         <div class="card-title">Capture Settings</div>
-        <div class="row"><div class="row-info"><label class="row-label" for="listen_mode">Listening mode</label><div class="row-desc">In wake mode, say “Hey JARVIS,” wait for the prompt, then give your command. Use the voice shortcut shown in the sidebar to interrupt playback.</div></div><select id="listen_mode"><option value="push">Push to talk</option><option value="wake">Hey JARVIS</option><option value="continuous">Continuous conversation</option></select></div>
+        <div class="row"><div class="row-info"><label class="row-label" for="listen_mode">Listening mode</label><div class="row-desc">In wake mode, say “Argus wake up,” wait for the prompt, then give your command. Use the voice shortcut shown in the sidebar to interrupt playback.</div></div><select id="listen_mode"><option value="push">Push to talk</option><option value="wake">Argus wake up</option><option value="continuous">Continuous conversation</option></select></div>
         <div class="row"><div class="row-info"><label class="row-label" for="reduce_rumble">Reduce microphone rumble</label><div class="row-desc">Filters low-frequency noise from vibration and airflow.</div></div><label class="switch"><input type="checkbox" id="reduce_rumble"><span class="slider"></span></label></div>
         <div class="row"><div class="row-info"><label class="row-label" for="vad_sensitivity">Voice sensitivity</label><div class="row-desc">Raise this for quiet speech and lower it when room noise triggers capture.</div></div><input id="vad_sensitivity" type="number" min="0" max="100" value="65"></div>
         <div class="row"><div class="row-info"><label class="row-label" for="endpoint_ms">End-of-speech silence (ms)</label><div class="row-desc">Increase this if natural pauses end the recording too early.</div></div><input id="endpoint_ms" type="number" min="250" max="3000" step="50" value="550"></div>

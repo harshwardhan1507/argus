@@ -1167,7 +1167,17 @@ class Session:
             or spec != self.cfg.provider
             or vendor not in {"agy", "antigravity"}
         ):
-            return get_provider(spec, self.cfg)
+            planner = get_provider(spec, self.cfg)
+            if self.owner and self.platform == "windows" and vendor in {"nvidia", "groq"}:
+                # The owner's desktop watchdog must distinguish model content
+                # from task creation, reasoning keepalives and pre-token retries.
+                # Reuse the existing label event. No text or payload is echoed.
+                async def report(stage):
+                    label = "Trying fallback provider" if stage == "provider_fallback" else "Thinking"
+                    await self.emit("computer.label.updated", label=label, detail=stage)
+
+                planner.on_progress = report
+            return planner
         if self._agy_planner is None:
             self._agy_planner = get_provider(spec, self.cfg)
         return self._agy_planner

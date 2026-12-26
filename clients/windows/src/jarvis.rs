@@ -11,13 +11,21 @@ pub enum ActionKind {
     Launch,
     /// Open a URL in the default browser and verify a browser window is active.
     OpenUrl,
+    SearchFiles {
+        all_drives: bool,
+    },
     /// Minimize the currently focused user window.
     MinimizeActive,
     /// Maximize / restore the currently focused user window.
     MaximizeActive,
+    RestoreActive,
+    NewTab,
+    CloseTab,
+    Write,
     /// Close the currently focused user window.
     CloseActive,
     SetVolume(u8),
+    AdjustVolume(i8),
     Mute(bool),
     Media(MediaCommand),
     Screenshot,
@@ -27,6 +35,8 @@ pub enum ActionKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaCommand {
     PlayPause,
+    Play,
+    Pause,
     Next,
     Previous,
 }
@@ -81,14 +91,32 @@ fn strip_prefix_polite(input: &str) -> String {
 
 /// Evaluate a bounded, explicit decimal arithmetic expression entirely locally.
 pub fn calculate(input: &str) -> Option<String> {
-    let clean = strip_prefix_polite(input).to_ascii_lowercase();
+    arithmetic(input, false).flatten()
+}
+
+/// Only speech recognizers need homophones. Keep this normalization local
+/// to complete expressions, never general prose, filenames or typed text.
+pub fn arithmetic_reply(input: &str, spoken: bool) -> Option<String> {
+    if incomplete_division(input) {
+        return Some("Which numbers should I divide?".into());
+    }
+    Some(match arithmetic(input, spoken)? {
+        Some(value) => format!("The answer is {value}."),
+        None => "I can't divide by zero.".into(),
+    })
+}
+
+/// The outer option distinguishes non-math from a valid, undefined result.
+fn arithmetic(input: &str, spoken: bool) -> Option<Option<String>> {
+    let clean = strip_prefix_polite(input).to_ascii_lowercase().replace('’', "'");
+    let clean = clean.trim_start_matches(['.', ',', ' ']);
     let expression = clean
         .strip_prefix("what is ")
         .or_else(|| clean.strip_prefix("what's "))
         .or_else(|| clean.strip_prefix("whats "))
         .or_else(|| clean.strip_prefix("calculate "))
         .or_else(|| clean.strip_prefix("compute "))
-        .unwrap_or(&clean);
+        .unwrap_or(clean);
     if expression.len() > 128 {
         return None;
     }
@@ -96,27 +124,32 @@ pub fn calculate(input: &str) -> Option<String> {
         .replace(" plus ", "+")
         .replace(" minus ", "-")
         .replace(" times ", "*")
+        .replace(" x ", "*")
         .replace(" multiplied by ", "*")
         .replace(" divided by ", "/")
         .replace('×', "*")
         .replace('÷', "/");
-    let expression = normalize_number_words(&expression);
+    let expression = normalize_number_words(&expression, spoken);
     let mut parser = Arithmetic {
         rest: expression.as_str(),
         operation: false,
+        division_by_zero: false,
     };
     let value = parser.sum()?;
-    if !parser.operation || !parser.rest.trim().is_empty() || !value.is_finite() {
+    if !parser.operation || !parser.rest.trim().is_empty() {
         return None;
+    }
+    if parser.division_by_zero {
+        return Some(None);
     }
     // Keep the precision of a decimal expression without exposing stray binary digits.
     let rounded: f64 = format!("{value:.14e}").parse().ok()?;
     rounded
         .is_finite()
-        .then(|| format!("{}", if rounded == 0.0 { 0.0 } else { rounded }))
+        .then(|| Some(format!("{}", if rounded == 0.0 { 0.0 } else { rounded })))
 }
 
-fn normalize_number_words(input: &str) -> String {
+fn normalize_number_words(input: &str, spoken: bool) -> String {
     let words = [
         ("zero", "0"),
         ("one", "1"),
@@ -143,7 +176,13 @@ fn normalize_number_words(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for part in input.split_inclusive(|c: char| !c.is_ascii_alphabetic()) {
         let alpha_end = part.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(part.len());
-        let word = &part[..alpha_end];
+        let word = match &part[..alpha_end] {
+            "too" | "to" if spoken => "two",
+            "won" if spoken => "one",
+            "for" if spoken => "four",
+            "ate" if spoken => "eight",
+            other => other,
+        };
         let sep = &part[alpha_end..];
         if let Some((_, digit)) = words.iter().find(|(w, _)| *w == word) {
             out.push_str(digit);
@@ -158,6 +197,7 @@ fn normalize_number_words(input: &str) -> String {
 struct Arithmetic<'a> {
     rest: &'a str,
     operation: bool,
+    division_by_zero: bool,
 }
 
 impl Arithmetic<'_> {
@@ -191,7 +231,7 @@ impl Arithmetic<'_> {
             } else if self.consume('/') {
                 let divisor = self.factor()?;
                 if divisor == 0.0 {
-                    return None;
+                    self.division_by_zero = true;
                 }
                 result /= divisor;
             } else {
@@ -233,12 +273,94 @@ fn url_encode_query(q: &str) -> String {
     out
 }
 
-/// Match a deterministic local command. Returns `None` for complex or ambiguous
-/// requests so they route to the `agy` AI brain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListeningCommand {
+    Listen,
+    Sleep,
+    Stop,
+    Silence,
+}
+
+/// Lifecycle controls take precedence over the command queue and app launches.
+pub fn listening_command(input: &str) -> Option<ListeningCommand> {
+    use ListeningCommand::*;
+    match strip_prefix_polite(input).to_ascii_lowercase().as_str() {
+        "start listening" | "wake up" | "wake up argus" | "hey argus" => Some(Listen),
+        "stop listening" | "go to sleep" | "sleep" => Some(Sleep),
+        "stop" | "stop stop" | "cancel" | "stop please" => Some(Stop),
+        "stop speaking" | "stop talking" | "be quiet" => Some(Silence),
+        _ => None,
+    }
+}
+
+pub fn literal_needs_approval(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    text.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| {
+        matches!(
+            word,
+            "send"
+                | "submit"
+                | "delete"
+                | "remove"
+                | "purchase"
+                | "buy"
+                | "pay"
+                | "login"
+                | "password"
+                | "passcode"
+                | "credential"
+                | "credentials"
+                | "secret"
+                | "token"
+                | "pin"
+                | "otp"
+        )
+    }) || ["log in", "sign in", "api key", "credit card"]
+        .iter()
+        .any(|term| text.contains(term))
+}
+
+pub fn incomplete_division(input: &str) -> bool {
+    let text = strip_prefix_polite(input).to_ascii_lowercase();
+    text == "divided by" || text.ends_with(" divided by") || text.starts_with("divided by ")
+}
+
+fn local(label: &str, kind: ActionKind) -> FastAction {
+    FastAction {
+        label: label.into(),
+        subject: "Window".into(),
+        kind,
+        target: String::new(),
+        verify_exes: Vec::new(),
+        verify_titles: Vec::new(),
+    }
+}
+
+/// Both English speech packs can transcribe "write" as "right". Resolve
+/// this only for a spoken sequence of individual digits in a selected
+/// Notepad session. Never interpret ordinary directions as typing.
+pub fn spoken_digits(text: &str) -> Option<FastAction> {
+    if text.len() > 180 || text.chars().any(char::is_control) {
+        return None;
+    }
+    let clean = strip_prefix_polite(text).to_ascii_lowercase();
+    let (verb, literal) = clean.split_once(' ')?;
+    if !matches!(verb, "write" | "right" | "type") {
+        return None;
+    }
+    let mapped = normalize_number_words(&literal.replace(',', " "), false);
+    let digits = mapped.split_whitespace().collect::<Vec<_>>();
+    if !(3..=20).contains(&digits.len()) || !digits.iter().all(|s| s.len() == 1 && s.as_bytes()[0].is_ascii_digit()) {
+        return None;
+    }
+    match_fast(&format!("write {}", digits.join(" ")))
+}
+
+/// Match a deterministic local command. Ambiguous requests use the planner.
 pub fn match_fast(text: &str) -> Option<FastAction> {
     let clean = strip_prefix_polite(text);
     let lower = clean.to_ascii_lowercase();
-    if lower.is_empty() {
+    if lower.is_empty() || listening_command(&clean).is_some() {
         return None;
     }
 
@@ -249,8 +371,38 @@ pub fn match_fast(text: &str) -> Option<FastAction> {
         }
     }
 
+    // Only a literal, single-line insertion in an identified Notepad editor.
+    // Never interpret text as shell input, shortcuts, or an instruction to submit.
+    if let Some(prefix) = ["write ", "type "].into_iter().find(|p| lower.starts_with(p))
+        && clean.len() <= 600
+        && !text.chars().any(char::is_control)
+        && !["write a ", "write an ", "write me ", "write about ", "write code "]
+            .iter()
+            .any(|p| lower.starts_with(p))
+        && !lower.contains(" in ")
+        && !lower.contains(" into ")
+    {
+        let mut action = local("Writing in Notepad…", ActionKind::Write);
+        // Keep literal punctuation that the command matcher normally trims.
+        let literal = text.trim();
+        let start = literal.find(&clean)? + prefix.len();
+        action.target = literal.get(start..)?.trim().to_owned();
+        action.subject = "Notepad".into();
+        action.verify_exes = vec!["notepad"];
+        return Some(action);
+    }
+
     // Deterministic window management actions (English + Hinglish).
     match lower.as_str() {
+        "restore" | "restore window" | "restore this window" | "restore this" => {
+            return Some(local("Restoring window…", ActionKind::RestoreActive));
+        }
+        "new tab" | "open new tab" | "open a new tab" | "create a new tab" | "create new tab" | "add a tab" => {
+            return Some(local("Opening tab…", ActionKind::NewTab));
+        }
+        "close tab" | "close the tab" | "close this tab" | "close current tab" | "close the current tab" => {
+            return Some(local("Closing tab…", ActionKind::CloseTab));
+        }
         "minimize"
         | "minimize window"
         | "minimize this"
@@ -307,12 +459,51 @@ pub fn match_fast(text: &str) -> Option<FastAction> {
         _ => {}
     }
 
+    if let Some(target) = lower
+        .strip_prefix("close the ")
+        .or_else(|| lower.strip_prefix("close "))
+    {
+        let target = target.trim();
+        let mut action = match target {
+            "browser" => {
+                let mut a = local("", ActionKind::CloseActive);
+                a.subject = "Browser".into();
+                a.verify_exes = vec!["chrome", "msedge", "firefox", "brave"];
+                a
+            }
+            "zed" | "vscode" => {
+                let mut a = local("", ActionKind::CloseActive);
+                let (name, exe) = if target == "zed" {
+                    ("Zed", "zed")
+                } else {
+                    ("VS Code", "code")
+                };
+                a.subject = name.into();
+                a.verify_exes = vec![exe];
+                a
+            }
+            _ => known_open(target).filter(|a| a.kind == ActionKind::Launch && !a.verify_exes.is_empty())?,
+        };
+        action.label = format!("Closing {}…", action.subject);
+        action.kind = ActionKind::CloseActive;
+        action.target.clear();
+        return Some(action);
+    }
+
     let system = match lower.as_str() {
+        "volume up" | "increase volume" | "turn up the volume" => {
+            Some(("Increasing volume", ActionKind::AdjustVolume(5)))
+        }
+        "volume down" | "decrease volume" | "turn down the volume" => {
+            Some(("Decreasing volume", ActionKind::AdjustVolume(-5)))
+        }
+        "play" | "play media" | "resume playback" => Some(("Playing media", ActionKind::Media(MediaCommand::Play))),
+        "pause" | "pause media" | "pause playback" => Some(("Pausing media", ActionKind::Media(MediaCommand::Pause))),
         "take a screenshot" | "take screenshot" => Some(("Taking screenshot", ActionKind::Screenshot)),
         "switch window" | "switch windows" | "previous window" => Some(("Switching windows", ActionKind::SwitchWindow)),
         "mute" | "mute volume" | "mute system volume" => Some(("Muting volume", ActionKind::Mute(true))),
         "unmute" | "unmute volume" | "unmute system volume" => Some(("Unmuting volume", ActionKind::Mute(false))),
-        "play or pause media" | "toggle media playback" => {
+        "play pause" | "play/pause" | "play or pause" | "play or pause media" | "toggle media playback" => {
             Some(("Toggling playback", ActionKind::Media(MediaCommand::PlayPause)))
         }
         "next track" | "next song" => Some(("Skipping to the next track", ActionKind::Media(MediaCommand::Next))),
@@ -347,14 +538,22 @@ pub fn match_fast(text: &str) -> Option<FastAction> {
     if let Some(query) = lower
         .strip_prefix("search files for ")
         .or_else(|| lower.strip_prefix("find files named "))
+        .or_else(|| lower.strip_prefix("search all drives for "))
+        .or_else(|| lower.strip_prefix("search this pc for "))
     {
         let query = clean[lower.len() - query.len()..].trim();
         if !query.is_empty() {
+            let all_drives = lower.starts_with("search all drives for ") || lower.starts_with("search this pc for ");
             return Some(FastAction {
                 label: "Searching files…".into(),
-                subject: "File Explorer search".into(),
-                kind: ActionKind::OpenUrl,
-                target: format!("search-ms:query={}", url_encode_query(query).replace('+', "%20")),
+                subject: if all_drives {
+                    "This PC search"
+                } else {
+                    "user folder search"
+                }
+                .into(),
+                kind: ActionKind::SearchFiles { all_drives },
+                target: query.into(),
                 verify_exes: vec!["explorer"],
                 verify_titles: vec!["search results"],
             });
@@ -411,7 +610,9 @@ pub fn match_fast(text: &str) -> Option<FastAction> {
         }
     }
     if let Some(q) = lower
-        .strip_prefix("search for ")
+        .strip_prefix("search google for ")
+        .or_else(|| lower.strip_prefix("search on google for "))
+        .or_else(|| lower.strip_prefix("search for "))
         .or_else(|| lower.strip_prefix("google "))
         .or_else(|| lower.strip_prefix("search "))
     {
@@ -666,6 +867,114 @@ mod tests {
     use super::*;
 
     #[test]
+    fn measure_local_command_routing() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        let examples = [
+            "what's two plus two",
+            "16 times 4",
+            "divided by",
+            "open notepad",
+            "open calculator",
+            "open google",
+            "notepad kholo",
+            "minimize",
+            "maximize",
+            "restore",
+            "switch window",
+            "close notepad",
+            "close the notepad",
+            "close this",
+            "close that",
+            "close it",
+            "mute",
+            "unmute",
+            "set volume to 50%",
+            "volume up",
+            "volume down",
+            "take screenshot",
+            "search google for python",
+            "search files for fixture",
+            "new tab",
+            "create a new tab",
+            "close tab",
+            "write 1 2 3",
+            "play",
+            "pause",
+            "next track",
+            "previous track",
+            "start listening",
+            "stop speaking",
+            "go to sleep",
+            "cancel",
+            "Argus wake up",
+        ];
+        let mut times = Vec::new();
+        for _ in 0..if cfg!(debug_assertions) { 1 } else { 100 } {
+            for text in examples {
+                let text = black_box(text);
+                let start = Instant::now();
+                let matched = listening_command(text).is_some()
+                    || arithmetic_reply(text, false).is_some()
+                    || match_fast(text).is_some();
+                times.push(start.elapsed());
+                assert!(matched, "{text}");
+            }
+        }
+        times.sort_unstable();
+        eprintln!(
+            "Local routing n={} median={:?} p99={:?} max={:?}",
+            times.len(),
+            times[times.len() / 2],
+            times[times.len() * 99 / 100],
+            times.last().unwrap()
+        );
+    }
+
+    #[test]
+    fn spoken_numbers_and_invalid_division_stay_local() {
+        assert_eq!(
+            arithmetic_reply("WHAT IS TOO PLUS TO", true).unwrap(),
+            "The answer is 4."
+        );
+        assert_eq!(
+            arithmetic_reply("what’s two plus two", false).unwrap(),
+            "The answer is 4."
+        );
+        assert!(arithmetic_reply("to plus too", false).is_none());
+        assert!(arithmetic_reply("open two plus two documents", true).is_none());
+        assert_eq!(
+            arithmetic_reply("5 / (1 - 1)", false).unwrap(),
+            "I can't divide by zero."
+        );
+        assert_eq!(
+            arithmetic_reply("divided by", true).unwrap(),
+            "Which numbers should I divide?"
+        );
+    }
+
+    #[test]
+    fn digit_dictation_does_not_rewrite_prose_or_typed_commands() {
+        for input in ["RIGHT ONE TWO THREE", "Write 1, two, 3.", "type one two three"] {
+            let action = spoken_digits(input).unwrap();
+            assert_eq!(action.kind, ActionKind::Write);
+            assert_eq!(action.target, "1 2 3");
+            assert_eq!(action.verify_exes, ["notepad"]);
+        }
+        for input in [
+            "right now",
+            "right two",
+            "right three times",
+            "write one two three and send",
+            "right 1 2\n3",
+        ] {
+            assert!(spoken_digits(input).is_none(), "{input}");
+        }
+        assert!(match_fast("right one two three").is_none());
+        assert_eq!(match_fast("write one two three").unwrap().target, "one two three");
+    }
+
+    #[test]
     fn evaluates_only_explicit_local_arithmetic() {
         assert_eq!(calculate("2 + 2").as_deref(), Some("4"));
         assert_eq!(
@@ -696,6 +1005,56 @@ mod tests {
     }
 
     #[test]
+    fn paired_commands_and_search_are_local() {
+        use ActionKind::*;
+        for (command, kind) in [
+            ("create a new tab", NewTab),
+            ("close tab", CloseTab),
+            ("restore", RestoreActive),
+            ("write 1 2 3", Write),
+            ("volume up", AdjustVolume(5)),
+            ("volume down", AdjustVolume(-5)),
+            ("set volume to 0%", SetVolume(0)),
+            ("set volume to 100%", SetVolume(100)),
+            ("play", Media(MediaCommand::Play)),
+            ("pause", Media(MediaCommand::Pause)),
+            ("next track", Media(MediaCommand::Next)),
+            ("previous track", Media(MediaCommand::Previous)),
+            ("close the terminal", CloseActive),
+            ("close it", CloseActive),
+        ] {
+            assert_eq!(match_fast(command).unwrap().kind, kind, "{command}");
+        }
+        assert_eq!(match_fast("Please write Hello!").unwrap().target, "Hello!");
+        assert_eq!(
+            match_fast("search google for python").unwrap().target,
+            "https://www.google.com/search?q=python"
+        );
+        let search = match_fast("search files for a b").unwrap();
+        assert_eq!(search.kind, ActionKind::SearchFiles { all_drives: false });
+        assert_eq!(
+            match_fast("search this PC for abc").unwrap().kind,
+            ActionKind::SearchFiles { all_drives: true }
+        );
+        assert_eq!(search.target, "a b");
+        assert!(incomplete_division("divided by"));
+        assert_eq!(calculate("16 divided by 4").as_deref(), Some("4"));
+        assert!(match_fast("write abc\nsubmit").is_none());
+        assert!(match_fast("close google").is_none());
+        for text in [
+            "Argus wake up",
+            "start listening",
+            "stop listening",
+            "go to sleep",
+            "cancel",
+            "stop speaking",
+        ] {
+            assert!(listening_command(text).is_some());
+            assert!(match_fast(text).is_none());
+        }
+    }
+
+    #[test]
     fn matches_common_jarvis_commands_without_hardcoded_coords() {
         let chrome = match_fast("open chrome").unwrap();
         assert_eq!(chrome.target, "chrome");
@@ -720,6 +1079,9 @@ mod tests {
         assert_eq!(match_fast("minimize window").unwrap().kind, ActionKind::MinimizeActive);
         assert_eq!(match_fast("maximize").unwrap().kind, ActionKind::MaximizeActive);
         assert_eq!(match_fast("close this window").unwrap().kind, ActionKind::CloseActive);
+        assert_eq!(match_fast("close notepad").unwrap().kind, ActionKind::CloseActive);
+        assert_eq!(match_fast("close the notepad").unwrap().subject, "Notepad");
+        assert_eq!(match_fast("close chrome").unwrap().subject, "Chrome");
         assert_eq!(match_fast("chrome kholo").unwrap().target, "chrome");
         assert_eq!(
             match_fast("youtube open karo").unwrap().target,

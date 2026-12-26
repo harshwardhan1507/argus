@@ -81,7 +81,7 @@ impl AgentState {
             AgentState::Initializing => Some(Duration::from_secs(8)),
             AgentState::Listening => Some(Duration::from_secs(48)),
             AgentState::Transcribing => Some(Duration::from_secs(78)),
-            AgentState::Reasoning => Some(Duration::from_secs(135)),
+            AgentState::Reasoning => Some(Duration::from_secs(25)),
             AgentState::Locating => Some(Duration::from_secs(6)),
             AgentState::Moving => Some(Duration::from_secs(4)),
             AgentState::Executing => Some(Duration::from_secs(10)),
@@ -199,6 +199,10 @@ impl StateMachine {
 
     pub fn req_id(&self) -> u64 {
         self.req_id
+    }
+
+    pub fn clear_records(&mut self) {
+        self.records.clear();
     }
 
     pub fn records(&self) -> &VecDeque<CommandRecord> {

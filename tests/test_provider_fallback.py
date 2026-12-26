@@ -90,18 +90,15 @@ def test_groq_config_and_vendor_registration():
 
 
 def test_text_only_models_disable_images():
-    for model in ("openai/gpt-oss-20b", "qwen/qwen3.8-27b", "nvidia/nemotron-3.5-bolt-e4b"):
+    for model in ("openai/gpt-oss-20b", "nvidia/nemotron-3.5-bolt-e4b"):
         assert model in TEXT_ONLY_MODELS
         p = OpenAICompatibleProvider(model, "k", "https://example.com/v1", vendor="groq")
         assert p.supports_images is False
 
-    vl = OpenAICompatibleProvider(
-        "nvidia/nemotron-3.5-super-vl-120b-a12b",
-        "k",
-        "https://integrate.api.nvidia.com/v1",
-        vendor="nvidia",
-    )
-    assert vl.supports_images is True
+    for vision_model in ("nvidia/nemotron-3.5-super-vl-120b-a12b", "qwen/qwen3.8-27b"):
+        assert vision_model not in TEXT_ONLY_MODELS
+        vp = OpenAICompatibleProvider(vision_model, "k", "https://example.com/v1", vendor="groq")
+        assert vp.supports_images is True
 
 
 def test_get_provider_wraps_with_fallback_when_configured():
@@ -146,6 +143,77 @@ def test_429_fails_over_and_triggers_cooldown():
     asyncio.run(run())
 
 
+def test_reasoning_pings_cannot_extend_the_hard_ttft(monkeypatch):
+    import freefall.providers.fallback as limits
+
+    monkeypatch.setattr(limits, "HARD_TTFT_S", 0.15)
+    primary = _StubProvider("nvidia:one", chunks=["late"], liveness_pings=25, liveness_interval=0.02)
+    fallback = _StubProvider("groq:two", chunks=["complete"])
+    provider = FallbackProvider(primary, fallback, ttft_timeout_s=0.1)
+    assert asyncio.run(_collect(provider)) == "complete"
+    assert primary.calls == fallback.calls == 1
+
+
+@pytest.mark.parametrize("empty", [(), (" ", "\t")])
+def test_empty_or_whitespace_is_not_a_first_token(empty):
+    primary = _StubProvider("nvidia:one", chunks=empty)
+    fallback = _StubProvider("groq:two", chunks=["New", " Delhi"])
+    assert asyncio.run(_collect(FallbackProvider(primary, fallback))) == "New Delhi"
+
+
+def test_both_fallback_and_cooldown_reads_are_bounded():
+    primary = _StubProvider("nvidia:one", error=ProviderError("busy", status=429))
+    fallback = _StubProvider("groq:two", delay_before_first=2, chunks=["too late"])
+    provider = FallbackProvider(primary, fallback, ttft_timeout_s=0.07)
+    for _ in range(2):
+        with pytest.raises(TimeoutError, match="TTFT"):
+            asyncio.run(_collect(provider))
+    assert primary.calls == 1
+    assert fallback.calls == 2
+
+
+def test_total_timeout_does_not_restart_after_the_first_token():
+    class Stall(_StubProvider):
+        async def stream(self, *_args, **_kwargs):
+            try:
+                yield "first"
+                await asyncio.sleep(2)
+            finally:
+                self.closed = True
+
+    primary = Stall("nvidia:one")
+    fallback = _StubProvider("groq:two", chunks=["spliced"])
+    provider = FallbackProvider(primary, fallback, total_timeout_s=0.08)
+    with pytest.raises(TimeoutError, match="total"):
+        asyncio.run(_collect(provider))
+    assert primary.closed and fallback.calls == 0
+
+
+def test_cancellation_closes_the_stream_without_trying_the_next_route():
+    async def run():
+        started = asyncio.Event()
+        closed = asyncio.Event()
+
+        class Waiting(_StubProvider):
+            async def stream(self, *_args, **_kwargs):
+                try:
+                    started.set()
+                    await asyncio.sleep(2)
+                    yield "late"
+                finally:
+                    closed.set()
+
+        fallback = _StubProvider("groq:two", chunks=["unexpected"])
+        request = asyncio.create_task(_collect(FallbackProvider(Waiting("nvidia:one"), fallback)))
+        await started.wait()
+        request.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await request
+        assert closed.is_set() and fallback.calls == 0
+
+    asyncio.run(run())
+
+
 def test_503_fails_over_to_fallback():
     async def run():
         primary = _StubProvider(
@@ -157,6 +225,23 @@ def test_503_fails_over_to_fallback():
 
         assert await _collect(fp) == "ok"
         assert fp.last_used_fallback is True
+
+    asyncio.run(run())
+
+
+def test_progress_reports_only_route_and_first_content_once():
+    async def run():
+        stages = []
+
+        async def progress(stage):
+            stages.append(stage)
+
+        primary = _StubProvider("nvidia:one", error=ProviderError("busy", status=503))
+        fallback = _StubProvider("groq:two", chunks=[" ", "New", " Delhi"])
+        route = FallbackProvider(primary, fallback)
+        route.on_progress = progress
+        assert await _collect(route) == "New Delhi"
+        assert stages == ["provider_wait", "provider_fallback", "provider_first"]
 
     asyncio.run(run())
 

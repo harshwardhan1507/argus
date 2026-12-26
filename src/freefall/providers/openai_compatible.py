@@ -3,7 +3,9 @@ server that speaks /v1/chat/completions. OpenRouter subclasses this."""
 
 from __future__ import annotations
 
+import asyncio
 import time
+from contextlib import aclosing
 from typing import AsyncIterator, Sequence
 from urllib.parse import urlsplit
 
@@ -22,7 +24,6 @@ OLLAMA_THINK_OFF = {"reasoning_effort": "none", "think": False}
 TEXT_ONLY_MODELS = frozenset(
     {
         "openai/gpt-oss-20b",
-        "qwen/qwen3.8-27b",
         "nvidia/nemotron-3.5-bolt-e4b",
     }
 )
@@ -67,6 +68,8 @@ class OpenAICompatibleProvider:
         # Ollama thinking models spend seconds thinking before the first
         # command line; off unless config keeps it on (is_ollama, create).
         self.think_off = think_off
+        self.concise_voice_answer = False
+        self.on_progress = None
         # Config reasoning_effort, only from create() below: the OpenRouter,
         # DeepSeek and Vercel subclasses build their own and never send it.
         self.reasoning_effort = reasoning_effort.strip()
@@ -81,13 +84,19 @@ class OpenAICompatibleProvider:
 
     def headers(self) -> dict[str, str]:
         h = {"content-type": "application/json"}
-        if self._key:
-            h["authorization"] = f"Bearer {self._key}"
+        if self._key and self._key.strip():
+            h["authorization"] = f"Bearer {self._key.strip()}"
         return h
 
     def payload(self, messages: list[Message], images: Sequence[Frame], max_tokens: int) -> dict:
         p = build_payload(self.model, messages, images, max_tokens)
-        if self.think_off:
+        if (
+            self.concise_voice_answer
+            and self.vendor == "nvidia"
+            and self.model == "nvidia/nemotron-3.5-super-vl-120b-a12b"
+        ):
+            p["chat_template_kwargs"] = {"enable_thinking": False}
+        elif self.think_off:
             p.update(OLLAMA_THINK_OFF)
         elif self.reasoning_effort:
             p["reasoning_effort"] = self.reasoning_effort
@@ -101,6 +110,17 @@ class OpenAICompatibleProvider:
         tools: Sequence[ToolSpec] = (),
         max_tokens: int = 800,
     ) -> AsyncIterator[str]:
+        source = self._content(messages, images, max_tokens)
+        if self.vendor in {"nvidia", "groq"}:
+            from .fallback import TOTAL_TIMEOUT_S, bounded_stream
+
+            deadline = asyncio.get_running_loop().time() + TOTAL_TIMEOUT_S
+            source = bounded_stream(source, deadline=deadline, provider=self, progress=self.on_progress)
+        async with aclosing(source):
+            async for chunk in source:
+                yield chunk
+
+    async def _content(self, messages: list[Message], images: Sequence[Frame], max_tokens: int) -> AsyncIterator[str]:
         if not self.base_url:
             raise ProviderError(f"no base URL for {self.vendor}")
         self.timing = StreamTiming()
@@ -111,6 +131,7 @@ class OpenAICompatibleProvider:
             timing=self.timing,
             base_url=self.base_url,
             model_spec=self.name,
+            require_done=self.vendor in {"nvidia", "groq"},
         ):
             if "error" in ev:
                 err = ev["error"]

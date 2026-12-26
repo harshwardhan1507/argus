@@ -33,10 +33,15 @@ fn now() -> f64 {
 /// typed characters to stop a long line at once (`keys::TypingWatch`); the
 /// events still go to the session, which decides Esc twice or a takeover.
 static USER_INPUT: AtomicU64 = AtomicU64::new(0);
+static ESCAPE_PRESSES: AtomicU64 = AtomicU64::new(0);
 static ESCAPE_STOPS: AtomicU64 = AtomicU64::new(0);
 thread_local! {
     static ESCAPE: std::cell::RefCell<(bool, KillSwitch)> =
         std::cell::RefCell::new((false, KillSwitch::new()));
+}
+
+pub fn escape_presses() -> u64 {
+    ESCAPE_PRESSES.load(Ordering::Acquire)
 }
 
 pub fn escape_stops() -> u64 {
@@ -81,6 +86,7 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
                     state.0 = false;
                 } else if !state.0 {
                     state.0 = true;
+                    ESCAPE_PRESSES.fetch_add(1, Ordering::Release);
                     if state.1.on_escape(event.t) {
                         ESCAPE_STOPS.fetch_add(1, Ordering::Release);
                         state.1.reset();

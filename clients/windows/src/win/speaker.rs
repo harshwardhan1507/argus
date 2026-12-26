@@ -220,7 +220,7 @@ fn play(segments: mpsc::Receiver<AudioSegment>, request: &PlaybackRequest<'_>, s
             if rate != *stream_rate {
                 return Err("Speech sample rate changed during playback".into());
             }
-            let gain = f32::from(request.settings.tts_volume) / 100.0;
+            let gain = (f32::from(request.settings.tts_volume) / 100.0) * 1.85;
             let mut written = 0;
             let mut last_write = Instant::now();
             while written < samples.len() && !request.cancelled() {
@@ -258,6 +258,10 @@ fn play(segments: mpsc::Receiver<AudioSegment>, request: &PlaybackRequest<'_>, s
                 return Err("Speaker did not finish playing buffered audio".into());
             }
             std::thread::sleep(Duration::from_millis(5));
+        }
+        // Let the audio hardware drain the final syllable before stopping the stream.
+        if !request.cancelled() {
+            std::thread::sleep(Duration::from_millis(120));
         }
     }
     drop(stream);
@@ -302,6 +306,137 @@ fn segments(text: &str) -> impl Iterator<Item = &str> {
     })
 }
 
+fn number_to_words(n: u64) -> String {
+    const ONES: [&str; 20] = [
+        "zero",
+        "one",
+        "two",
+        "three",
+        "four",
+        "five",
+        "six",
+        "seven",
+        "eight",
+        "nine",
+        "ten",
+        "eleven",
+        "twelve",
+        "thirteen",
+        "fourteen",
+        "fifteen",
+        "sixteen",
+        "seventeen",
+        "eighteen",
+        "nineteen",
+    ];
+    const TENS: [&str; 10] = [
+        "", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety",
+    ];
+    match n {
+        0..=19 => ONES[n as usize].to_string(),
+        20..=99 => {
+            let t = TENS[(n / 10) as usize];
+            let r = n % 10;
+            if r == 0 {
+                t.to_string()
+            } else {
+                format!("{t} {}", ONES[r as usize])
+            }
+        }
+        100..=999 => {
+            let h = ONES[(n / 100) as usize];
+            let r = n % 100;
+            if r == 0 {
+                format!("{h} hundred")
+            } else {
+                format!("{h} hundred {}", number_to_words(r))
+            }
+        }
+        _ => {
+            let (scale, name) = [
+                (1_000_000_000_000_000_000, "quintillion"),
+                (1_000_000_000_000_000, "quadrillion"),
+                (1_000_000_000_000, "trillion"),
+                (1_000_000_000, "billion"),
+                (1_000_000, "million"),
+                (1_000, "thousand"),
+            ]
+            .into_iter()
+            .find(|(scale, _)| n >= *scale)
+            .unwrap();
+            let whole = number_to_words(n / scale);
+            if n.is_multiple_of(scale) {
+                format!("{whole} {name}")
+            } else {
+                format!("{whole} {name} {}", number_to_words(n % scale))
+            }
+        }
+    }
+}
+
+/// Spell out signs and decimal digits before segmenting sentences. A full
+/// stop after an integer is still punctuation. Keep leading zeros audible.
+fn spell_numbers_for_tts(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if matches!(ch, '-' | '−')
+            && chars.peek().is_some_and(char::is_ascii_digit)
+            && (out.is_empty() || out.ends_with([' ', '(', '\n']))
+        {
+            out.push_str("minus ");
+            continue;
+        }
+        if !ch.is_ascii_digit() {
+            out.push(ch);
+            continue;
+        }
+        let mut digits = ch.to_string();
+        while let Some(n) = chars.next_if(char::is_ascii_digit) {
+            digits.push(n);
+        }
+        if let Ok(n) = digits.parse::<u64>()
+            && (!digits.starts_with('0') || digits.len() == 1)
+        {
+            out.push_str(&number_to_words(n));
+        } else {
+            out.push_str(
+                &digits
+                    .bytes()
+                    .map(|b| number_to_words((b - b'0') as u64))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            );
+        }
+        if chars.peek() == Some(&'.') && chars.clone().nth(1).is_some_and(|c| c.is_ascii_digit()) {
+            chars.next();
+            out.push_str(" point");
+            while let Some(digit) = chars.next_if(char::is_ascii_digit) {
+                out.push(' ');
+                out.push_str(&number_to_words(digit as u64 - '0' as u64));
+            }
+        }
+        if chars.next_if_eq(&'%').is_some() {
+            out.push_str(" percent");
+        }
+    }
+    out
+}
+
+#[test]
+fn kokoro_numbers_keep_their_sign_point_and_sentence_boundary() {
+    assert_eq!(spell_numbers_for_tts("4. 64."), "four. sixty four.");
+    assert_eq!(
+        spell_numbers_for_tts("Answer: -2.05."),
+        "Answer: minus two point zero five."
+    );
+    assert_eq!(
+        spell_numbers_for_tts("12500 and 0.3%"),
+        "twelve thousand five hundred and zero point three percent"
+    );
+    assert_eq!(spell_numbers_for_tts("007"), "zero zero seven");
+}
+
 fn kokoro(model: &sherpa::Synthesizer, request: &Speech, start: Instant) -> Result<(), String> {
     let sid = if request.settings.tts_voice == "bm_lewis" {
         27
@@ -309,6 +444,7 @@ fn kokoro(model: &sherpa::Synthesizer, request: &Speech, start: Instant) -> Resu
         26
     };
     let speed = f32::from(request.settings.tts_speed) / 100.0;
+    let spoken_text = spell_numbers_for_tts(&request.text);
     std::thread::scope(|scope| {
         let (tx, rx) = mpsc::sync_channel(1);
         let playback_request = PlaybackRequest {
@@ -321,7 +457,7 @@ fn kokoro(model: &sherpa::Synthesizer, request: &Speech, start: Instant) -> Resu
         };
         let playback = scope.spawn(move || play(rx, &playback_request, start));
         let synthesis = (|| {
-            for sentence in segments(&request.text).take(64) {
+            for sentence in segments(&spoken_text).take(64) {
                 if request.cancel.load(Ordering::Acquire) {
                     break;
                 }
