@@ -27,7 +27,7 @@ def make(dist: Path, names: list[str], sums: dict[str, str] | None = None) -> Pa
 
 
 RELEASE = [
-    "Freefall-windows-x64.msi",
+    "ARGUS-windows-x64.msi",
     "freefall-sbom.spdx.json",
 ]
 
@@ -40,7 +40,7 @@ def test_the_expected_release_passes(tmp_path, capsys):
 
 
 def test_one_installer_is_enough(tmp_path):
-    assert release_files.problems(make(tmp_path / "dist", ["Freefall-windows-x64.msi"])) == []
+    assert release_files.problems(make(tmp_path / "dist", ["ARGUS-windows-x64.msi"])) == []
 
 
 @pytest.mark.parametrize(
@@ -65,12 +65,12 @@ def test_no_installer_fails(tmp_path):
 def test_sha256sums_must_match_the_files_exactly(tmp_path):
     good = {n: hashlib.sha256(n.encode()).hexdigest() for n in RELEASE}
     missing = dict(good)
-    del missing["Freefall-windows-x64.msi"]
-    assert "SHA256SUMS does not list Freefall-windows-x64.msi" in release_files.problems(
+    del missing["ARGUS-windows-x64.msi"]
+    assert "SHA256SUMS does not list ARGUS-windows-x64.msi" in release_files.problems(
         make(tmp_path / "a", RELEASE, missing)
     )
-    wrong = dict(good, **{"Freefall-windows-x64.msi": "0" * 64})
-    assert "SHA256SUMS has the wrong SHA-256 for Freefall-windows-x64.msi" in release_files.problems(
+    wrong = dict(good, **{"ARGUS-windows-x64.msi": "0" * 64})
+    assert "SHA256SUMS has the wrong SHA-256 for ARGUS-windows-x64.msi" in release_files.problems(
         make(tmp_path / "b", RELEASE, wrong)
     )
     ghost = dict(good, **{"freefall.rb": "0" * 64})

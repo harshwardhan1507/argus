@@ -31,7 +31,7 @@ jobs:
       - name: Verify clean install, Start menu, offline demo and Stop
         shell: pwsh
         run: |
-          $msi = @(Get-ChildItem clients/windows/packaging/out -Filter "Freefall-*-x64.msi")
+          $msi = @(Get-ChildItem clients/windows/packaging/out -Filter "ARGUS-*-x64.msi")
           if ($msi.Count -ne 1) { throw "expected one built MSI, found $($msi.Count)" }
           python -I scripts/ci/check_msi.py tables $msi[0].FullName
           if ($LASTEXITCODE -ne 0) { throw "the MSI is incomplete (see above)" }
@@ -39,9 +39,9 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         if: always()
         with:
-          name: freefall-windows-msi-smoke
+          name: argus-windows-msi-smoke
           path: |
-            clients/windows/packaging/out/Freefall-*-x64.msi
+            clients/windows/packaging/out/ARGUS-*-x64.msi
             clients/windows/packaging/out/install.log
             clients/windows/packaging/out/uninstall.log
           if-no-files-found: warn

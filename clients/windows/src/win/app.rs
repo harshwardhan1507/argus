@@ -197,14 +197,26 @@ fn with_ui<R>(f: impl FnOnce(&mut Ui) -> R) -> Option<R> {
 fn settings_path() -> Option<PathBuf> {
     Some(
         PathBuf::from(std::env::var_os("APPDATA")?)
+            .join("ARGUS")
+            .join("app.txt"),
+    )
+}
+
+fn legacy_settings_path() -> Option<PathBuf> {
+    Some(
+        PathBuf::from(std::env::var_os("APPDATA")?)
             .join("Freefall")
             .join("app.txt"),
     )
 }
 
 fn load_settings() -> Settings {
-    settings_path()
-        .and_then(|p| std::fs::read_to_string(p).ok())
+    // Non-destructive migration fallback: older ARGUS builds shared Freefall's
+    // AppData path and UpgradeCode, so they cannot be distinguished from an
+    // upstream Freefall install. Read the legacy file only until ARGUS saves
+    // its own settings file; never modify or delete the legacy file.
+    let path = settings_path().filter(|p| p.exists()).or_else(legacy_settings_path);
+    path.and_then(|p| std::fs::read_to_string(p).ok())
         .map(|t| Settings::parse(&t))
         .unwrap_or_default()
 }
@@ -385,11 +397,11 @@ pub(super) fn kill_on_close_job() -> Result<HANDLE, String> {
 
 fn ensure_brain(settings: &Settings, ui: &dyn Fn(ToUi)) -> Result<Option<Brain>, String> {
     if brain_up() {
-        return Err("Port 8765 is already in use. Close the other Freefall brain and retry.".into());
+        return Err("Port 8765 is already in use. Close the other ARGUS or Freefall brain and retry.".into());
     }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let (python, args) = app::brain_launch(&exe, &settings.model, &|k| std::env::var(k).ok(), &|p| p.exists())
-        .ok_or("No brain found. Install Freefall or set FREEFALL_PYTHON to a Python with the brain.")?;
+        .ok_or("No brain found. Install ARGUS or set FREEFALL_PYTHON to a Python with the brain.")?;
     ui(ToUi::Status("Starting brain…".into()));
     use std::os::windows::process::CommandExt;
     let token = owner::random_hex()?;
@@ -2298,7 +2310,7 @@ fn set_text(parent: HWND, id: i32, text: &str) {
 }
 
 fn message_box(owner: HWND, text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
-    unsafe { MessageBoxW(Some(owner), &wide(text), w!("Freefall"), style | MB_SETFOREGROUND) }
+    unsafe { MessageBoxW(Some(owner), &wide(text), w!("ARGUS"), style | MB_SETFOREGROUND) }
 }
 
 fn answer_confirm(ui: &mut Ui, approved: bool) {
@@ -2736,7 +2748,7 @@ fn create_win(
 fn install_panic_log() {
     std::panic::set_hook(Box::new(|info| {
         if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
-            let path = PathBuf::from(dir).join("Freefall").join("app-error.log");
+            let path = PathBuf::from(dir).join("ARGUS").join("app-error.log");
             let _ = path.parent().map(std::fs::create_dir_all);
             let _ = std::fs::write(&path, format!("{info}\n"));
         }
@@ -2748,7 +2760,7 @@ pub fn run() -> i32 {
     match run_inner() {
         Ok(()) => 0,
         Err(e) => {
-            unsafe { MessageBoxW(None, &wide(&e), w!("Freefall"), MB_ICONERROR) };
+            unsafe { MessageBoxW(None, &wide(&e), w!("ARGUS"), MB_ICONERROR) };
             1
         }
     }
@@ -2756,7 +2768,7 @@ pub fn run() -> i32 {
 
 fn run_inner() -> Result<(), String> {
     win::init()?;
-    if let Ok(existing) = unsafe { FindWindowW(w!("FreefallMain"), w!("Freefall")) } {
+    if let Ok(existing) = unsafe { FindWindowW(w!("FreefallMain"), w!("ARGUS")) } {
         // Trigger a quick ping / show message on existing instance if already running.
         unsafe {
             let _ = PostMessageW(Some(existing), WM_TRAY, WPARAM(0), LPARAM(WM_LBUTTONUP as isize));
@@ -2774,7 +2786,7 @@ fn run_inner() -> Result<(), String> {
     let main = create_win(
         WS_EX_TOOLWINDOW,
         w!("FreefallMain"),
-        "Freefall",
+        "ARGUS",
         WS_POPUP,
         [0, 0, 0, 0],
         None,
@@ -2806,7 +2818,7 @@ fn run_inner() -> Result<(), String> {
     let confirm = create_win(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
         w!("FreefallConfirm"),
-        "Freefall asks first",
+        "ARGUS asks first",
         WS_POPUP | WS_CAPTION | WS_BORDER,
         [40, 40, 500, 136],
         Some(main),
@@ -3010,7 +3022,7 @@ fn run_inner() -> Result<(), String> {
             hIcon: freefall_icon(GetSystemMetrics(SM_CXSMICON)),
             ..Default::default()
         };
-        let tip: Vec<u16> = format!("Freefall ({talk_keys})").encode_utf16().collect();
+        let tip: Vec<u16> = format!("ARGUS ({talk_keys})").encode_utf16().collect();
         let n = tip.len().min(nid.szTip.len() - 1);
         nid.szTip[..n].copy_from_slice(&tip[..n]);
         let _ = Shell_NotifyIconW(NIM_ADD, &nid);

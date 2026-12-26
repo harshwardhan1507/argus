@@ -14,7 +14,7 @@ import hashlib
 import sys
 from pathlib import Path
 
-INSTALLERS = ("Freefall-windows-x64.msi",)
+INSTALLERS = ("ARGUS-windows-x64.msi",)
 ALLOWED = frozenset(INSTALLERS + ("freefall-sbom.spdx.json", "SHA256SUMS"))
 
 

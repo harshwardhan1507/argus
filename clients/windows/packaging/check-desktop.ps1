@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Verify the installed Freefall App shortcut, offline demo and Stop button.
+  Verify the installed ARGUS App shortcut, offline demo and Stop button.
 
 .DESCRIPTION
   Run on a disposable interactive Windows desktop after installing the MSI.
@@ -75,11 +75,11 @@ function Send-DesktopAction([string] $BaseUrl, [string] $Path, [hashtable] $Body
   Invoke-RestMethod @Params | Out-Null
 }
 
-if (Get-Process -Name freefall-app -ErrorAction SilentlyContinue) { throw "A Freefall App process already exists" }
+if (Get-Process -Name argus-app -ErrorAction SilentlyContinue) { throw "An ARGUS App process already exists" }
 $Exe = (Resolve-Path -LiteralPath $Exe).ProviderPath
 $Shortcut = (Resolve-Path -LiteralPath $Shortcut).ProviderPath
-$Profile = [IO.Directory]::CreateTempSubdirectory("freefall-desktop-check-").FullName
-$AppData = Join-Path $Profile "Freefall"
+$Profile = [IO.Directory]::CreateTempSubdirectory("argus-desktop-check-").FullName
+$AppData = Join-Path $Profile "ARGUS"
 New-Item -ItemType Directory -Path $AppData | Out-Null
 Set-Content -LiteralPath (Join-Path $AppData "app.txt") -Encoding utf8NoBOM -Value @("model=fake:demo", "mode=dry-run")
 
@@ -102,10 +102,10 @@ try {
   }
   Start-Process -FilePath $Shortcut
   $Process = Wait-ForValue "the installed application process" {
-    Get-Process -Name freefall-app -ErrorAction SilentlyContinue |
+    Get-Process -Name argus-app -ErrorAction SilentlyContinue |
       Where-Object { $_.Path -eq $Exe } | Select-Object -First 1
   }
-  $Port = Wait-ForValue "the Freefall UI endpoint" {
+  $Port = Wait-ForValue "the ARGUS UI endpoint" {
     $Conn = Get-NetTCPConnection -OwningProcess $Process.Id -State Listen -ErrorAction SilentlyContinue |
       Where-Object { $_.LocalAddress -eq "127.0.0.1" } | Select-Object -First 1
     if ($Conn) { [int]$Conn.LocalPort }
@@ -113,12 +113,12 @@ try {
   $BaseUrl = "http://127.0.0.1:$Port"
   $ByProcess = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ProcessIdProperty, [int]$Process.Id)
   $Root = [Windows.Automation.AutomationElement]::RootElement
-  $Window = Wait-ForValue "the Freefall App window" {
+  $Window = Wait-ForValue "the ARGUS App window" {
     $Root.FindAll([Windows.Automation.TreeScope]::Children, [Windows.Automation.Condition]::TrueCondition) |
       Where-Object {
         $_.Current.NativeWindowHandle -ne 0 -and
         $_.Current.ClassName -eq "Chrome_WidgetWin_1" -and
-        $_.Current.Name -match "^Freefall(\s|$)"
+        $_.Current.Name -match "^ARGUS(\s|$)"
       } |
       Where-Object {
         $Owner = Get-Process -Id $_.Current.ProcessId -ErrorAction SilentlyContinue
@@ -127,7 +127,7 @@ try {
       Select-Object -First 1
   }
   $MainWindow = [IntPtr]$Window.Current.NativeWindowHandle
-  Write-Host "Start menu: launched the installed Freefall App"
+  Write-Host "Start menu: launched the installed ARGUS App"
 
   $State = Wait-ForValue "the desktop UI state" {
     try { Get-DesktopState $BaseUrl } catch { $null }

@@ -1,4 +1,4 @@
-//! The Windows app (`freefall-app`): a notification-area icon, a window to ask
+//! The Windows app (`argus-app`): a notification-area icon, a window to ask
 //! in, confirmations, the companion and push to talk, around one brain
 //! session. This module is the pure part (what the window shows, how the
 //! brain is started, which key the brain needs), tested on any OS; the Win32
@@ -20,8 +20,8 @@ pub const DEFAULT_MODEL: &str = "agy:default";
 pub const DEMO_MODEL: &str = "fake:demo";
 /// Confirmation countdown, seconds: as the macOS app (Settings > Safety, 1-10, default 3).
 pub const COUNTDOWN_S: f64 = 3.0;
-/// Where saved keys live in Windows Credential Manager: `Freefall:<ENV NAME>`.
-pub const CREDENTIAL_PREFIX: &str = "Freefall:";
+/// Where saved keys live in Windows Credential Manager: `ARGUS:<ENV NAME>`.
+pub const CREDENTIAL_PREFIX: &str = "ARGUS:";
 
 /// Worker thread -> window.
 #[derive(Debug)]
@@ -202,7 +202,7 @@ impl VisualConfig {
 }
 
 /// What the app remembers between runs (never a key: keys are in Credential
-/// Manager). One `name=value` per line in `%APPDATA%\Freefall\app.txt`.
+/// Manager). One `name=value` per line in `%APPDATA%\ARGUS\app.txt`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
     pub model: String,
@@ -460,7 +460,7 @@ pub fn ink(line: &str, m: &Mapping) -> Option<Ink> {
 /// Explain the data the app shares and name the jobs reported by the brain.
 pub fn disclosure(recipients: &str) -> String {
     format!(
-        "Freefall transcribes microphone audio on this computer. When a request needs the brain, \
+        "ARGUS transcribes microphone audio on this computer. When a request needs the brain, \
          it shares your transcript or typed request and the selected screen and app context.\n\n{recipients}\n\n\
          Press Esc twice to stop the current request."
     )
@@ -506,7 +506,7 @@ pub fn confirm_wait(requested: f64, limit: f64) -> f64 {
 /// The countdown pill's text.
 pub fn countdown_text(summary: &str, left: f64) -> String {
     let left = left.ceil().max(0.0) as u64;
-    format!("{summary} in {left} s. Choose Now to do it; otherwise Freefall does not.")
+    format!("{summary} in {left} s. Choose Now to do it; otherwise ARGUS does not.")
 }
 
 /// The brain to start when nothing answers on the brain port: the installed
@@ -624,20 +624,20 @@ mod tests {
         assert_eq!(confirm_wait(0.0, 0.0), 10.0);
         let t = countdown_text("Press Search", 2.2);
         assert!(t.starts_with("Press Search in 3 s"), "{t}");
-        assert!(t.contains("otherwise Freefall does not"), "{t}");
+        assert!(t.contains("otherwise ARGUS does not"), "{t}");
     }
 
     #[test]
     fn the_installed_brain_wins_then_the_source_checkout() {
-        let exe = Path::new(r"C:\Program Files\Freefall\bin\freefall-app.exe");
-        let installed = Path::new(r"C:\Program Files\Freefall\brain\python\python.exe");
+        let exe = Path::new(r"C:\Program Files\ARGUS\bin\argus-app.exe");
+        let installed = Path::new(r"C:\Program Files\ARGUS\brain\python\python.exe");
         let none = |_: &str| None;
         let (py, args) = brain_launch(exe, "fake:demo", &none, &|p| p == installed).unwrap();
         assert_eq!(py, installed);
         assert_eq!(
             args,
             ["-I", "-B", "-m", "freefall.cli", "serve", "--provider", "fake:demo"],
-            "isolated, as freefall-brain.cmd"
+            "isolated, as argus-brain.cmd"
         );
         let dev = |k: &str| (k == "FREEFALL_PYTHON").then(|| r"C:\src\freefall\.venv\Scripts\python.exe".to_string());
         let (py, args) = brain_launch(exe, "openai:x", &dev, &|p| !p.starts_with(r"C:\Program Files")).unwrap();

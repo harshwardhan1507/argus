@@ -38,7 +38,7 @@ def good() -> dict:
             d("TARGETDIR", "", "SourceDir"),
             d("ProgramFiles64Folder", "TARGETDIR", "PFiles64"),
             d("ProgramMenuFolder", "TARGETDIR", "."),
-            d("INSTALLFOLDER", "ProgramFiles64Folder", "Freefall"),
+            d("INSTALLFOLDER", "ProgramFiles64Folder", "ARGUS"),
             d(BIN, "INSTALLFOLDER", "bin"),
             d(BRAIN, "INSTALLFOLDER", "brain"),
             d(PY, BRAIN, "pyth~1|python"),
@@ -46,24 +46,32 @@ def good() -> dict:
         "Component": [
             c(k, v) for k, v in (("cLaunch", "INSTALLFOLDER"), ("cBrain", "INSTALLFOLDER"), ("cLic", "INSTALLFOLDER"))
         ]
-        + [c("cBinBrain", BIN), c("cExe", BIN), c("cPy", PY)],
+        + [c("cBinArgus", BIN), c("cBinBrain", BIN), c("cExe", BIN), c("cApp", BIN), c("cPy", PY)],
         "File": [
-            f("fLaunch", "cLaunch", "abcd.cmd|freefall.cmd"),
-            f("fBrain", "cBrain", "efgh.cmd|freefall-brain.cmd"),
+            f("fLaunch", "cLaunch", "abcd.cmd|argus.cmd"),
+            f("fBrain", "cBrain", "efgh.cmd|argus-brain.cmd"),
             f("fLic", "cLic", "LICENSE.txt"),
-            f("fBinBrain", "cBinBrain", "ijkl.cmd|freefall-brain.cmd"),
-            f("fExe", "cExe", "mnop.exe|freefall-windows.exe"),
+            f("fBinArgus", "cBinArgus", "qrst.cmd|argus.cmd"),
+            f("fBinBrain", "cBinBrain", "ijkl.cmd|argus-brain.cmd"),
+            f("fExe", "cExe", "mnop.exe|argus-windows.exe"),
+            f("fApp", "cApp", "uvwx.exe|argus-app.exe"),
             f("fPy", "cPy", "python.exe"),
         ],
         "Shortcut": [
             {
-                "Shortcut": "FreefallStart",
+                "Shortcut": "ArgusStart",
                 "Directory_": "ProgramMenuFolder",
-                "Name": "Freefall",
-                "Target": "[INSTALLFOLDER]freefall.cmd",
-            }
+                "Name": "ARGUS",
+                "Target": "[INSTALLFOLDER]argus.cmd",
+            },
+            {
+                "Shortcut": "ArgusApp",
+                "Directory_": "ProgramMenuFolder",
+                "Name": "ARGUS App",
+                "Target": "[INSTALLFOLDER]bin\\argus-app.exe",
+            },
         ],
-        "Environment": [{"Environment": "FreefallPath", "Name": "=-*PATH", "Value": "[~];[INSTALLFOLDER]bin"}],
+        "Environment": [{"Environment": "ArgusPath", "Name": "=-*PATH", "Value": "[~];[INSTALLFOLDER]bin"}],
         "Dialog": [{"Dialog": n} for n in ("WelcomeEulaDlg", "ProgressDlg", "ExitDialog", "FatalError")],
         "InstallUISequence": [{"Action": n} for n in ("CostFinalize", "WelcomeEulaDlg", "ProgressDlg", "ExitDialog")],
         "CustomAction": [
@@ -71,17 +79,17 @@ def good() -> dict:
                 "Action": "SetWIXUI_EXITDIALOGOPTIONALTEXT",
                 "Type": "51",
                 "Source": "WIXUI_EXITDIALOGOPTIONALTEXT",
-                "Target": "Freefall is installed in [INSTALLFOLDER]. Start it from the Start menu: Freefall.",
+                "Target": "ARGUS is installed in [INSTALLFOLDER]. Start it from the Start menu: ARGUS or ARGUS App.",
             }
         ],
-        "Property": [{"Property": "UpgradeCode", "Value": "{8CE23E8A-4ACA-422D-93C7-FC73103F1D20}"}],
+        "Property": [{"Property": "UpgradeCode", "Value": "{A595E7A6-B68A-423A-B4E9-E76CF119F7EA}"}],
     }
 
 
 def v020() -> dict:
     """What the published v0.2.0 MSI holds: no launchers, Shortcut, Dialog or CustomAction table."""
     t = good()
-    t["File"] = [r for r in t["File"] if r["File"] not in ("fLaunch", "fBinBrain")]
+    t["File"] = [r for r in t["File"] if r["File"] not in ("fLaunch", "fBinArgus", "fBinBrain")]
     for name in ("Shortcut", "Dialog", "CustomAction"):
         del t[name]
     t["InstallUISequence"] = [{"Action": "CostFinalize"}, {"Action": "ExecuteAction"}]
@@ -91,14 +99,14 @@ def v020() -> dict:
 def test_a_complete_package_passes():
     assert check_msi.problems(good()) == []
     paths = check_msi.install_paths(good())
-    assert paths["fPy"] == "brain\\python\\python.exe" and paths["fLaunch"] == "freefall.cmd"
+    assert paths["fPy"] == "brain\\python\\python.exe" and paths["fLaunch"] == "argus.cmd"
 
 
 def test_the_v020_package_fails_on_every_missing_piece():
     found = "\n".join(check_msi.problems(v020()))
     for needle in (
-        "no freefall.cmd",
-        "no bin\\freefall-brain.cmd",
+        "no argus.cmd",
+        "no bin\\argus-brain.cmd",
         "no Shortcut table",
         "ExitDialog",
         "WelcomeEulaDlg",
@@ -111,12 +119,12 @@ def test_the_v020_package_fails_on_every_missing_piece():
 @pytest.mark.parametrize(
     ("change", "needle"),
     [
-        (lambda t: t["File"].pop(0), "no freefall.cmd"),
+        (lambda t: t["File"].pop(0), "no argus.cmd"),
         # The brain launcher in the top folder only: not found by name on PATH.
-        (lambda t: t["File"].pop(3), "no bin\\freefall-brain.cmd"),
-        (lambda t: t["File"].pop(5), "brain\\python\\python.exe"),
-        (lambda t: t["Component"][0].update(Directory_=BIN), "no freefall.cmd"),
-        (lambda t: t["Shortcut"][0].update(Target="[INSTALLFOLDER]freefall-brain.cmd"), "no Start menu entry"),
+        (lambda t: t["File"].pop(4), "no bin\\argus-brain.cmd"),
+        (lambda t: t["File"].pop(7), "brain\\python\\python.exe"),
+        (lambda t: t["Component"][0].update(Directory_=BIN), "no argus.cmd"),
+        (lambda t: t["Shortcut"][0].update(Target="[INSTALLFOLDER]argus-brain.cmd"), "no Start menu entry"),
         (lambda t: t["Shortcut"][0].update(Directory_="DesktopFolder"), "no Start menu entry"),
         (lambda t: t["Environment"][0].update(Value="[INSTALLFOLDER]"), "PATH"),
         (lambda t: t["InstallUISequence"].pop(), "ExitDialog"),
@@ -323,7 +331,7 @@ def test_the_build_links_the_c_runtime_in_and_checks_the_client():
     assert "-C target-feature=+crt-static" in flags
     staging = re.search(r"(?ms)^foreach \(\$Exe in ([^)]+)\) \{\n(.*?)^\}", script)
     assert staging is not None
-    assert set(re.findall(r'"([^"]+)"', staging[1])) == {"freefall-windows.exe", "freefall-app.exe"}
+    assert set(re.findall(r'"([^"]+)"', staging[1])) == {"argus-windows.exe", "argus-app.exe"}
     assert staging.start() < script.index("4/4 MSI")
     body = staging[2]
     copied = body.index('release\\$Exe") -Destination (Join-Path $Stage "bin")')
