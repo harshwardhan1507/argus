@@ -3,6 +3,7 @@ server that speaks /v1/chat/completions. OpenRouter subclasses this."""
 
 from __future__ import annotations
 
+import time
 from typing import AsyncIterator, Sequence
 from urllib.parse import urlsplit
 
@@ -18,6 +19,13 @@ OLLAMA_PORT = 11434
 # reads `think`. Ollama ignores fields it does not know, so both are sent and
 # whichever this Ollama version reads takes effect.
 OLLAMA_THINK_OFF = {"reasoning_effort": "none", "think": False}
+TEXT_ONLY_MODELS = frozenset(
+    {
+        "openai/gpt-oss-20b",
+        "qwen/qwen3.8-27b",
+        "nvidia/nemotron-3.5-bolt-e4b",
+    }
+)
 
 
 def build_payload(model: str, messages: list[Message], images: Sequence[Frame], max_tokens: int) -> dict:
@@ -67,7 +75,9 @@ class OpenAICompatibleProvider:
         self._key = api_key
         self.base_url = base_url
         self.timing = StreamTiming()
+        self.last_liveness: float = 0.0
         self.coordinate_space = model_space(model)
+        self.supports_images = model not in TEXT_ONLY_MODELS
 
     def headers(self) -> dict[str, str]:
         h = {"content-type": "application/json"}
@@ -107,7 +117,12 @@ class OpenAICompatibleProvider:
                 msg = err.get("message", "") if isinstance(err, dict) else str(err)
                 raise ProviderError(f"{self.vendor} error: {redact_provider_text(msg)[:200]}")
             for choice in ev.get("choices") or []:
-                text = (choice.get("delta") or {}).get("content")
+                delta = choice.get("delta") or {}
+                if delta.get("reasoning_content"):
+                    # Keep TTFT liveness alive while reasoning models think, without
+                    # yielding reasoning text to the structured command parser.
+                    self.last_liveness = time.monotonic()
+                text = delta.get("content")
                 if text:
                     self.timing.mark_token()
                     yield text

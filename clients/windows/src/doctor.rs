@@ -21,6 +21,7 @@ pub const API_KEY_ENVS: &[&str] = &[
     "ANTHROPIC_API_KEY",
     "OPENROUTER_API_KEY",
     "NVIDIA_API_KEY",
+    "GROQ_API_KEY",
 ];
 
 /// Outcome of a single diagnostic check.

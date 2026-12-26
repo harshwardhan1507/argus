@@ -14,8 +14,12 @@ use freefall_client_core::protocol::{BrainEvent, Mode};
 
 pub const BRAIN_URL: &str = "ws://127.0.0.1:8765/v1/session";
 pub const BRAIN_PORT: u16 = 8765;
-/// The default brain when none is saved: local Antigravity (`agy`) CLI, no API key needed.
-pub const DEFAULT_MODEL: &str = "agy:default";
+/// The default primary / heavy / vision model (NVIDIA NIM).
+pub const DEFAULT_MODEL: &str = "nvidia:nvidia/nemotron-3.5-super-vl-120b-a12b";
+/// The default fast model for short non-vision requests (NVIDIA NIM).
+pub const DEFAULT_FAST_MODEL: &str = "nvidia:nvidia/nemotron-3.5-bolt-e4b";
+/// The default fallback model when NVIDIA NIM fails over (Groq).
+pub const DEFAULT_FALLBACK_MODEL: &str = "groq:openai/gpt-oss-20b";
 /// Scripted demo model (no key and no network).
 pub const DEMO_MODEL: &str = "fake:demo";
 /// Confirmation countdown, seconds: as the macOS app (Settings > Safety, 1-10, default 3).
@@ -571,6 +575,7 @@ pub fn key_env(model: &str) -> Option<&'static str> {
         "openrouter" => Some("OPENROUTER_API_KEY"),
         "deepseek" => Some("DEEPSEEK_API_KEY"),
         "nvidia" => Some("NVIDIA_API_KEY"),
+        "groq" => Some("GROQ_API_KEY"),
         _ => None,
     }
 }
