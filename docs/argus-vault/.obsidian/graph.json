@@ -1,0 +1,70 @@
+{
+  "collapse-filter": false,
+  "search": "",
+  "showTags": true,
+  "showAttachments": false,
+  "hideUnresolved": false,
+  "showOrphans": true,
+  "collapse-color-groups": false,
+  "colorGroups": [
+    {
+      "query": "path:\"01 - Identity & Persona\"",
+      "color": {
+        "a": 1,
+        "rgb": 3718392
+      }
+    },
+    {
+      "query": "path:\"02 - Architecture\"",
+      "color": {
+        "a": 1,
+        "rgb": 10980346
+      }
+    },
+    {
+      "query": "path:\"03 - UI & Design System\"",
+      "color": {
+        "a": 1,
+        "rgb": 2278750
+      }
+    },
+    {
+      "query": "path:\"04 - Engineering Audit & Bugs\"",
+      "color": {
+        "a": 1,
+        "rgb": 15680580
+      }
+    },
+    {
+      "query": "path:\"05 - Safety, Privacy & Benchmarks\"",
+      "color": {
+        "a": 1,
+        "rgb": 16098851
+      }
+    },
+    {
+      "query": "path:\"06 - Roadmap & Execution\"",
+      "color": {
+        "a": 1,
+        "rgb": 5814783
+      }
+    },
+    {
+      "query": "path:\"07 - Testing & QA\"",
+      "color": {
+        "a": 1,
+        "rgb": 15548997
+      }
+    }
+  ],
+  "collapse-display": false,
+  "showArrow": true,
+  "textFadeMultiplier": 0,
+  "nodeSizeMultiplier": 1.15,
+  "lineSizeMultiplier": 1,
+  "collapse-forces": false,
+  "centerStrength": 0.5,
+  "repelStrength": 10,
+  "linkStrength": 1,
+  "linkDistance": 220
+}
