@@ -15,6 +15,8 @@ pub struct Vad {
     endpoint_frames: u64,
     above: u64,
     silence: u64,
+    noise_floor: f64,
+    noise_samples: u64,
     pub heard: bool,
 }
 
@@ -25,6 +27,8 @@ impl Vad {
             endpoint_frames: u64::from(endpoint_ms) * u64::from(RATE) / 1000,
             above: 0,
             silence: 0,
+            noise_floor: 0.0,
+            noise_samples: 0,
             heard: false,
         }
     }
@@ -39,16 +43,29 @@ impl Vad {
     }
 
     pub fn observe(&mut self, rms: f64, frames: u32) -> Endpoint {
-        let frames = u64::from(frames);
+        let f = u64::from(frames);
         if !self.heard {
-            self.above = if rms >= self.threshold { self.above + frames } else { 0 };
-            self.heard = self.above >= u64::from(RATE) / 20;
-        } else if rms >= self.threshold * 0.7 {
-            self.silence = 0;
+            // Adaptively calibrate ambient room/fan noise floor during the first ~300 ms
+            // before speech onset (ignoring loud speech frames so immediate speech still triggers).
+            if self.noise_samples < u64::from(RATE) * 3 / 10 && rms < self.threshold * 1.15 {
+                let total = self.noise_samples + f;
+                self.noise_floor = (self.noise_floor * self.noise_samples as f64 + rms * f as f64) / total as f64;
+                self.noise_samples = total;
+            }
+            let onset = self.threshold.max(self.noise_floor * 2.2);
+            self.above = if rms >= onset { self.above + f } else { 0 };
+            if self.above >= u64::from(RATE) / 20 {
+                self.heard = true;
+            }
         } else {
-            self.silence += frames;
-            if self.silence >= self.endpoint_frames {
-                return Endpoint::SpeechEnded;
+            let sustain = (self.threshold * 0.7).max(self.noise_floor * 1.8);
+            if rms >= sustain {
+                self.silence = 0;
+            } else {
+                self.silence += f;
+                if self.silence >= self.endpoint_frames {
+                    return Endpoint::SpeechEnded;
+                }
             }
         }
         Endpoint::Continue
@@ -80,6 +97,19 @@ impl RumbleFilter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ambient_fan_noise_does_not_keep_endpoint_open() {
+        let mut vad = Vad::new(65, 850);
+        // 250 ms of steady fan noise at 0.004 RMS (above static sustain threshold ~0.003).
+        assert_eq!(vad.observe(0.004, RATE / 4), Endpoint::Continue);
+        assert!(!vad.heard);
+        // Loud speech onset triggers heard.
+        assert_eq!(vad.observe(0.04, RATE / 10), Endpoint::Continue);
+        assert!(vad.heard);
+        // Back to steady fan noise -> ends cleanly after 850 ms instead of hanging 20s.
+        assert_eq!(vad.observe(0.004, RATE * 9 / 10), Endpoint::SpeechEnded);
+    }
 
     #[test]
     fn a_partial_can_arm_the_endpoint_for_quiet_speech() {

@@ -246,10 +246,44 @@ fn handle_conn(
         body.push_str(&String::from_utf8_lossy(&extra[..m]));
     }
 
+    let path = path.split('?').next().unwrap_or(path);
     match (method, path) {
         ("GET", "/") | ("GET", "/index.html") => {
             respond(stream, "200 OK", "text/html; charset=utf-8", PAGE_HTML.as_bytes())
         }
+        ("GET", "/settings.html") | ("GET", "/isle") => {
+            let html = ISLE_SETTINGS_HTML.replace(
+                "</head>",
+                r#"<style>html,body{background:#09090d!important;color:#fff;color-scheme:dark;margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;}</style></head>"#,
+            );
+            respond(stream, "200 OK", "text/html; charset=utf-8", html.as_bytes())
+        }
+        ("GET", "/dock.html") => {
+            let bridge = r#"<style>html,body{background:#09090d!important;color:#fff;color-scheme:dark;margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;}</style></head>"#;
+            let script = r#"<script>
+(function(){
+  const p = new URLSearchParams(location.search);
+  const st = p.get('state') || 'flyout';
+  const dock = document.querySelector('.dock');
+  if (dock) dock.setAttribute('data-state', st);
+  const ask = document.getElementById('askInput') || document.querySelector('input[type="text"]');
+  if (ask) {
+    ask.addEventListener('keydown', function(e){
+      if (e.key === 'Enter' && ask.value.trim()) {
+        fetch('/api/task', { method:'POST', body: new URLSearchParams({ text: ask.value.trim() }) });
+        ask.value = '';
+      }
+    });
+  }
+  const stopBtn = document.querySelector('.btn-stop, #stopBtn');
+  if (stopBtn) stopBtn.addEventListener('click', function(){ fetch('/api/stop', { method:'POST' }); });
+  window.argusTalk = function(){ fetch('/api/talk', { method:'POST' }); };
+})();
+</script></body>"#;
+            let html = ISLE_DOCK_HTML.replace("</head>", bridge).replace("</body>", script);
+            respond(stream, "200 OK", "text/html; charset=utf-8", html.as_bytes())
+        }
+        ("GET", "/argus-isle.css") => respond(stream, "200 OK", "text/css; charset=utf-8", ISLE_CSS.as_bytes()),
         ("GET", "/api/state") => {
             let json = state.lock().map(|s| snapshot_json(&s)).unwrap_or_else(|_| "{}".into());
             respond(stream, "200 OK", "application/json; charset=utf-8", json.as_bytes())
@@ -373,21 +407,36 @@ fn handle_conn(
 }
 
 pub fn open_window(url: &str) {
+    open_sized(url, 820, 620);
+}
+
+pub fn open_sized(url: &str, width: i32, height: i32) {
+    open_positioned(url, width, height, None);
+}
+
+pub fn open_positioned(url: &str, width: i32, height: i32, pos: Option<(i32, i32)>) {
     let candidates = [
         r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
         r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
     ];
     for edge in candidates {
         if std::path::Path::new(edge).is_file() {
-            let _ = std::process::Command::new(edge)
-                .arg(format!("--app={url}"))
-                .arg("--window-size=1020,740")
-                .spawn();
+            let mut cmd = std::process::Command::new(edge);
+            cmd.arg(format!("--app={url}"))
+                .arg(format!("--window-size={width},{height}"));
+            if let Some((x, y)) = pos {
+                cmd.arg(format!("--window-position={x},{y}"));
+            }
+            let _ = cmd.spawn();
             return;
         }
     }
     let _ = std::process::Command::new("cmd").args(["/c", "start", "", url]).spawn();
 }
+
+const ISLE_CSS: &str = include_str!("../ui/argus-isle.css");
+const ISLE_DOCK_HTML: &str = include_str!("../ui/dock.html");
+const ISLE_SETTINGS_HTML: &str = include_str!("../ui/settings.html");
 
 const PAGE_HTML: &str = r##"<!doctype html>
 <html lang="en" data-theme="dark">

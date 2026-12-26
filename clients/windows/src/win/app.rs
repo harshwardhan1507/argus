@@ -82,6 +82,7 @@ const WM_WAKE: u32 = WM_APP + 1;
 const WM_TRAY: u32 = WM_APP + 2;
 const WM_UI_ACTION: u32 = WM_APP + 3;
 const WM_FAST_EVENT: u32 = WM_APP + 4;
+const WM_DOCK_ACTION: u32 = WM_APP + 5;
 
 const ID_STATUS: i32 = 104;
 const ID_NOW: i32 = 201;
@@ -375,11 +376,19 @@ fn telemetry_with_motion(ui: &Ui) -> String {
 
 fn sync_server(ui: &mut Ui) {
     append_telemetry(ui);
+    let accent = match ui.arrow_tone {
+        ArrowTone::Idle => win::dock_host::DockAccent::Idle,
+        ArrowTone::Listening => win::dock_host::DockAccent::Listening,
+        ArrowTone::Thinking => win::dock_host::DockAccent::Working,
+        ArrowTone::Error => win::dock_host::DockAccent::Danger,
+    };
+    let level = mic_level();
+    win::dock_host::set_dock_accent(accent);
+    win::dock_host::set_dock_mic_level(level);
     let status = ui.status.clone();
     let state = ui.fsm.state().as_str().to_string();
     let talk_keys = ui.talk_keys.clone();
     let talking = ui.talking.is_some();
-    let level = mic_level();
     let settings = ui.settings.clone();
     let history = ui.history.clone();
     let telemetry_json = telemetry_with_motion(ui);
@@ -413,11 +422,12 @@ fn push_log(ui: &mut Ui, line: String) {
     sync_server(ui);
 }
 
-fn set_status(ui: &mut Ui, text: &str, tone: ArrowTone, show_ms: Option<u32>) {
+fn set_status(ui: &mut Ui, text: &str, tone: ArrowTone, _show_ms: Option<u32>) {
     ui.status = text.to_string();
     ui.arrow_text = text.to_string();
     ui.arrow_tone = tone;
-    show_arrow(ui, show_ms);
+    // The right-edge dock already reflects Idle/Listening/Thinking/Error states.
+    // Only show the floating `FreefallArrow` cursor when there is an actual click/point target.
     sync_server(ui);
 }
 
@@ -2819,7 +2829,7 @@ fn tray_menu(main: HWND) {
                 with_ui(toggle_talk);
             }
             ID_TRAY_SETTINGS => {
-                with_ui(|ui| settings_ui::open_window(&ui.server.url));
+                with_ui(|ui| settings_ui::open_window(&format!("{}settings.html", ui.server.url)));
             }
             ID_TRAY_QUIT => {
                 let _ = DestroyWindow(main);
@@ -2843,10 +2853,32 @@ extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             with_ui(drain_fast_events);
             LRESULT(0)
         }
+        WM_DOCK_ACTION => {
+            match wp.0 {
+                0 => {
+                    with_ui(toggle_talk);
+                }
+                5 | 6 => {
+                    with_ui(|ui| {
+                        let (right_x, center_y) = win::dock_host::dock_anchor_pos();
+                        let w = 820;
+                        let h = 620;
+                        let x = (right_x - w).max(8);
+                        let y = (center_y - h / 2).max(24);
+                        settings_ui::open_positioned(&format!("{}settings.html", ui.server.url), w, h, Some((x, y)));
+                    });
+                }
+                _ => {
+                    // Icons 1..=4 (Calendar, Gmail, GitHub, PDF Notes) are Phase 8 MCP previews.
+                    // Never lock the dock in purple Working/waveform state for unbuilt icons.
+                }
+            }
+            LRESULT(0)
+        }
         WM_TRAY => {
             match lp.0 as u32 {
                 WM_LBUTTONUP => {
-                    with_ui(|ui| settings_ui::open_window(&ui.server.url));
+                    with_ui(|ui| settings_ui::open_window(&format!("{}settings.html", ui.server.url)));
                 }
                 WM_RBUTTONUP => tray_menu(h),
                 _ => {}
@@ -3451,6 +3483,10 @@ fn run_inner() -> Result<(), String> {
             history: Vec::new(),
         })
     });
+    // Create and show the native Isle obsidian-glass right-edge floating dock
+    // (`28×28` orb → `48×240` hover pill, excluded from screen captures).
+    let _ = win::dock_host::create_dock_window(main, WM_DOCK_ACTION);
+
     // Watchdog timer guarantees the UI can never stay stuck in Thinking/Reasoning.
     unsafe {
         SetTimer(Some(main), TIMER_WATCHDOG, 250, None);
