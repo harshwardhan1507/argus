@@ -215,7 +215,7 @@ impl Session {
                     .find(other)
             });
         }
-        if current.is_some() || action.verify_exes.is_empty() || action.kind != CloseActive {
+        if current.is_some() || action.verify_exes.is_empty() || !matches!(action.kind, CloseActive | CloseTab) {
             return current.cloned();
         }
         // A named close may find an app in the background, but never by title.

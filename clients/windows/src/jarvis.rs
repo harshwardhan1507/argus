@@ -512,6 +512,51 @@ pub fn match_fast(text: &str) -> Option<FastAction> {
         _ => {}
     }
 
+    if let Some(app_name) = lower
+        .strip_prefix("close the current tab in ")
+        .or_else(|| lower.strip_prefix("close the current tab of "))
+        .or_else(|| lower.strip_prefix("close current tab in "))
+        .or_else(|| lower.strip_prefix("close current tab of "))
+        .or_else(|| lower.strip_prefix("close the tab in "))
+        .or_else(|| lower.strip_prefix("close the tab of "))
+        .or_else(|| lower.strip_prefix("close this tab in "))
+        .or_else(|| lower.strip_prefix("close this tab of "))
+        .or_else(|| lower.strip_prefix("close tab in "))
+        .or_else(|| lower.strip_prefix("close tab of "))
+        .or_else(|| lower.strip_prefix("close tab on "))
+        .or_else(|| {
+            lower
+                .strip_prefix("close the ")
+                .or_else(|| lower.strip_prefix("close this "))
+                .or_else(|| lower.strip_prefix("close "))
+                .and_then(|s| s.strip_suffix(" tab"))
+        })
+    {
+        let app_name = app_name
+            .trim()
+            .trim_start_matches("the ")
+            .trim_end_matches(" please")
+            .trim_end_matches(" for me")
+            .trim_end_matches(',')
+            .trim();
+        let tab_app = match app_name {
+            "chrome" | "google chrome" => Some(("Chrome", vec!["chrome"])),
+            "edge" | "microsoft edge" => Some(("Edge", vec!["msedge"])),
+            "firefox" => Some(("Firefox", vec!["firefox"])),
+            "brave" => Some(("Brave", vec!["brave"])),
+            "notepad" | "note pad" | "node pad" => Some(("Notepad", vec!["notepad"])),
+            "explorer" | "file explorer" => Some(("Explorer", vec!["explorer"])),
+            "terminal" | "windows terminal" => Some(("Terminal", vec!["windowsterminal"])),
+            _ => None,
+        };
+        if let Some((subject, verify_exes)) = tab_app {
+            let mut action = local(&format!("Closing {subject} tab…"), ActionKind::CloseTab);
+            action.subject = subject.into();
+            action.verify_exes = verify_exes;
+            return Some(action);
+        }
+    }
+
     if let Some(target) = lower
         .strip_prefix("close the ")
         .or_else(|| lower.strip_prefix("close "))
@@ -647,23 +692,36 @@ pub fn match_fast(text: &str) -> Option<FastAction> {
     }
 
     // Web searches: English ("search <q>", "google <q>") + Hinglish ("<q> search karo").
-    if let Some(q) = lower
-        .strip_prefix("search on youtube for ")
+    let yt_query = lower
+        .strip_prefix("search in youtube for ")
+        .or_else(|| lower.strip_prefix("search on youtube for "))
         .or_else(|| lower.strip_prefix("search youtube for "))
+        .or_else(|| lower.strip_prefix("search in youtube "))
         .or_else(|| lower.strip_prefix("search on youtube "))
         .or_else(|| lower.strip_prefix("youtube search "))
+        .map(|q| clean[lower.len() - q.len()..].trim())
+        .or_else(|| {
+            let body_prefix = ["search for ", "search ", "look up ", "find "]
+                .into_iter()
+                .find(|p| lower.starts_with(p))?;
+            let rest_lower = &lower[body_prefix.len()..];
+            let sfx = [" on youtube", " in youtube"]
+                .into_iter()
+                .find(|s| rest_lower.ends_with(s))?;
+            let end = clean.len() - sfx.len();
+            Some(clean.get(body_prefix.len()..end)?.trim())
+        });
+    if let Some(q) = yt_query
+        && !q.is_empty()
     {
-        let q = clean[lower.len() - q.len()..].trim();
-        if !q.is_empty() {
-            return Some(FastAction {
-                label: format!("Searching YouTube: {q}"),
-                subject: "YouTube".into(),
-                kind: ActionKind::OpenUrl,
-                target: format!("https://www.youtube.com/results?search_query={}", url_encode_query(q)),
-                verify_exes: vec!["chrome", "msedge", "firefox", "brave"],
-                verify_titles: vec!["youtube"],
-            });
-        }
+        return Some(FastAction {
+            label: format!("Searching YouTube: {q}"),
+            subject: "YouTube".into(),
+            kind: ActionKind::OpenUrl,
+            target: format!("https://www.youtube.com/results?search_query={}", url_encode_query(q)),
+            verify_exes: vec!["chrome", "msedge", "firefox", "brave"],
+            verify_titles: vec!["youtube"],
+        });
     }
     if let Some(q) = lower
         .strip_prefix("youtube pe ")
@@ -697,26 +755,36 @@ pub fn match_fast(text: &str) -> Option<FastAction> {
             });
         }
     }
-    if let Some(q) = lower
+    let web_query = lower
         .strip_prefix("search google for ")
+        .or_else(|| lower.strip_prefix("search in google for "))
         .or_else(|| lower.strip_prefix("search on google for "))
+        .or_else(|| lower.strip_prefix("search in google "))
         .or_else(|| lower.strip_prefix("search on google "))
         .or_else(|| lower.strip_prefix("search the web for "))
+        .or_else(|| lower.strip_prefix("look up "))
         .or_else(|| lower.strip_prefix("search for "))
         .or_else(|| lower.strip_prefix("google "))
         .or_else(|| lower.strip_prefix("search "))
+        .map(|q| {
+            let raw = clean[lower.len() - q.len()..].trim();
+            let rl = raw.to_ascii_lowercase();
+            [" on google", " in google", " on the web"]
+                .into_iter()
+                .find_map(|sfx| rl.ends_with(sfx).then(|| raw[..raw.len() - sfx.len()].trim()))
+                .unwrap_or(raw)
+        });
+    if let Some(q) = web_query
+        && !q.is_empty()
     {
-        let q = clean[lower.len() - q.len()..].trim();
-        if !q.is_empty() {
-            return Some(FastAction {
-                label: format!("Searching: {q}"),
-                subject: "Browser".into(),
-                kind: ActionKind::OpenUrl,
-                target: format!("https://www.google.com/search?q={}", url_encode_query(q)),
-                verify_exes: vec!["chrome", "msedge", "firefox", "brave"],
-                verify_titles: vec!["google"],
-            });
-        }
+        return Some(FastAction {
+            label: format!("Searching: {q}"),
+            subject: "Browser".into(),
+            kind: ActionKind::OpenUrl,
+            target: format!("https://www.google.com/search?q={}", url_encode_query(q)),
+            verify_exes: vec!["chrome", "msedge", "firefox", "brave"],
+            verify_titles: vec!["google"],
+        });
     }
 
     // Safe navigation phrases restricted strictly to existing known_open websites.
@@ -1153,6 +1221,43 @@ mod tests {
         assert_eq!(calculate("16 divided by 4").as_deref(), Some("4"));
         assert!(match_fast("write abc\nsubmit").is_none());
         assert!(match_fast("close google").is_none());
+        // YouTube & Google natural search phrasing
+        for phrase in [
+            "search in youtube for rust tutorials",
+            "search in youtube rust tutorials",
+            "search rust tutorials on youtube",
+            "search for rust tutorials in youtube",
+            "look up rust tutorials on youtube",
+        ] {
+            let act = match_fast(phrase).unwrap_or_else(|| panic!("missed: {phrase}"));
+            assert_eq!(act.kind, ActionKind::OpenUrl);
+            assert_eq!(
+                act.target,
+                "https://www.youtube.com/results?search_query=rust+tutorials"
+            );
+        }
+        for phrase in [
+            "search in google for rust",
+            "search rust on google",
+            "look up rust on google",
+        ] {
+            let act = match_fast(phrase).unwrap_or_else(|| panic!("missed: {phrase}"));
+            assert_eq!(act.target, "https://www.google.com/search?q=rust");
+        }
+        // Named-app tab close
+        for phrase in [
+            "close the tab of chrome",
+            "close tab in chrome",
+            "close the current tab in chrome",
+            "close chrome tab",
+        ] {
+            let act = match_fast(phrase).unwrap_or_else(|| panic!("missed: {phrase}"));
+            assert_eq!(act.kind, ActionKind::CloseTab);
+            assert_eq!(act.verify_exes, vec!["chrome"]);
+        }
+        let np_tab = match_fast("close the notepad tab").unwrap();
+        assert_eq!(np_tab.kind, ActionKind::CloseTab);
+        assert_eq!(np_tab.verify_exes, vec!["notepad"]);
         for text in [
             "Argus wake up",
             "start listening",
