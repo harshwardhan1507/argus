@@ -1536,8 +1536,10 @@ fn voice_update(ui: &mut Ui, event: Value) {
         "capture_finished" => {
             cancel_talk(ui);
             ui.voice_pointer = serde_json::from_value(event["pointer"].clone()).unwrap_or(None);
-            ui.fsm.transition(ui.active_req, AgentState::Transcribing, None);
-            set_status(ui, "Transcribing…", ArrowTone::Thinking, None);
+            if ui.voice_test != VoiceTest::Wake {
+                ui.fsm.transition(ui.active_req, AgentState::Transcribing, None);
+                set_status(ui, "Transcribing…", ArrowTone::Thinking, None);
+            }
         }
         "recognition_ready"
             if ui.voice_test == VoiceTest::Provider
@@ -2495,8 +2497,9 @@ fn stop_request(ui: &mut Ui) {
 
 fn route_request(ui: &mut Ui, text: String, pointer: voice::Pointer) {
     if let Some(answer) = jarvis::calculate(&text) {
-        request_event(ui, ToUi::Say(answer.clone()));
-        complete_request(ui, &answer);
+        let spoken = format!("The answer is {answer}.");
+        request_event(ui, ToUi::Say(spoken.clone()));
+        complete_request(ui, &spoken);
         return;
     }
     if matches!(ui.settings.mode, Mode::Background | Mode::Drive)
