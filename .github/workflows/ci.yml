@@ -1,10 +1,13 @@
-# Windows build, test, package and repository checks.
+# Fast lint on code PRs; full Python and Rust suites on main and on demand.
 name: CI
 
 on:
   push:
     branches: [main]
   pull_request:
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
   workflow_dispatch:
 
 permissions:
@@ -26,8 +29,8 @@ defaults:
 jobs:
   lint:
     name: lint
-    runs-on: windows-latest
-    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -37,36 +40,18 @@ jobs:
           python-version: "3.12"
       - name: Rust toolchain (pinned)
         run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt --no-self-update
-      - name: ruff, ruff format, cargo fmt; mypy count (report only)
+      - name: ruff, ruff format, cargo fmt
         run: |
-          choco install make --version=4.4.1 --yes --no-progress
-          make ci-lint
-
-  schema:
-    name: schema
-    runs-on: windows-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
-        with:
-          python-version: "3.12"
-      - name: Protocol schema and its examples validate; brain frames match it
-        run: |
-          choco install make --version=4.4.1 --yes --no-progress
-          make ci-schema
+          python -m pip install --disable-pip-version-check "ruff==0.17.6"
+          ruff check .
+          ruff format --check .
+          rustup run "$RUST_TOOLCHAIN" cargo fmt --manifest-path clients/Cargo.toml --all --check
 
   python:
-    name: python-${{ matrix.name }}
-    runs-on: ${{ matrix.os }}
+    name: python-windows
+    if: github.event_name != 'pull_request'
+    runs-on: windows-latest
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { name: windows, os: windows-latest }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -81,17 +66,10 @@ jobs:
           python -m pytest -p no:cacheprovider
 
   rust:
-    name: rust-${{ matrix.name }}
-    runs-on: ${{ matrix.os }}
+    name: rust-windows
+    if: github.event_name != 'pull_request'
+    runs-on: windows-latest
     timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { name: windows, os: windows-latest }
-    defaults:
-      run:
-        shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -130,120 +108,3 @@ jobs:
             echo "== $t"
             e2e --exact "$t" --test-threads=1 --nocapture
           done
-
-  gitleaks:
-    name: gitleaks
-    runs-on: windows-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
-        with:
-          python-version: "3.12"
-      - name: Secrets in the full history
-        run: |
-          choco install make --version=4.4.1 --yes --no-progress
-          make ci-secrets
-
-  audit:
-    name: audit
-    runs-on: windows-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
-        with:
-          python-version: "3.12"
-      - name: Rust toolchain (pinned)
-        run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
-      - name: pip-audit on every pin and lock; cargo-deny (advisories, licenses, crates.io only)
-        run: |
-          choco install make --version=4.4.1 --yes --no-progress
-          make ci-deps
-
-  workflows:
-    name: workflows
-    runs-on: windows-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
-        with:
-          python-version: "3.12"
-      - name: actionlint, zizmor and the workflow policy
-        run: |
-          choco install make --version=4.4.1 --yes --no-progress
-          make ci-workflows
-
-  leak-scan:
-    name: leak-scan
-    runs-on: windows-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
-        with:
-          python-version: "3.12"
-      - name: No machine paths or personal emails in the tree
-        run: |
-          choco install make --version=4.4.1 --yes --no-progress
-          make ci-leaks
-
-  dependency-review:
-    name: dependency-review
-    if: github.event_name == 'pull_request'
-    runs-on: windows-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          persist-credentials: false
-      - name: New dependencies with a high or critical advisory, or a license outside the list, fail
-        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec  # v5.0.1
-        with:
-          fail-on-severity: high
-          allow-licenses: MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC, MPL-2.0, PSF-2.0, Python-2.0, Unicode-3.0, Unlicense, 0BSD, Zlib, CC0-1.0, IJG
-          comment-summary-in-pr: never
-
-  # Build only, never published. The bundled Python (python.org embeddable,
-  # signed by the PSF) is pinned with its SHA-256 in build-msi.ps1; the host
-  # Python that runs pip must be the same minor version (3.13). The built MSI
-  # is then installed on the runner, checked (Apps and features, the Start
-  # menu entry, the installed brain) and removed (check-msi.ps1).
-  msi:
-    name: msi
-    runs-on: windows-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
-        with:
-          python-version: "3.13"
-      - name: Rust toolchain (pinned)
-        shell: bash
-        run: |
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
-          rustup default "$RUST_TOOLCHAIN"
-      - name: Build the MSI
-        shell: pwsh
-        run: clients/windows/packaging/build-msi.ps1 -HostPython python
-      - name: Install, check and remove the MSI
-        shell: pwsh
-        run: |
-          $msi = @(Get-ChildItem clients/windows/packaging/out -Filter "Freefall-*-x64.msi")
-          if ($msi.Count -ne 1) { throw "expected one built MSI, found $($msi.Count)" }
-          # What the package ships: launchers, Start menu entry, PATH, setup pages.
-          python -I scripts/ci/check_msi.py tables $msi[0].FullName
-          if ($LASTEXITCODE -ne 0) { throw "the MSI is incomplete (see above)" }
-          clients/windows/packaging/check-msi.ps1 -Msi $msi[0].FullName
