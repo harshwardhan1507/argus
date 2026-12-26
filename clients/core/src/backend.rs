@@ -61,6 +61,8 @@ pub trait Accessibility {
 pub trait Input {
     /// `input_backend` in session.create.
     fn name(&self) -> &'static str;
+    /// The app may cancel while a multi-event input operation is in progress.
+    fn set_cancel_flag(&mut self, _cancel: std::sync::Arc<std::sync::atomic::AtomicBool>) {}
     /// Post events. Background mode delivers to `target` only (no pointer
     /// takeover); drive mode posts system input. Returns `observed.via`.
     fn post(

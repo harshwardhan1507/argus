@@ -7,6 +7,8 @@
 //! and released (`keys::drive`, `Input::release_all`).
 
 use std::mem::ManuallyDrop;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use freefall_client_core::backend::Input;
@@ -53,6 +55,14 @@ pub struct WinInput {
     held_layout: keys::HeldLayout<HKL>,
     uia: Option<IUIAutomation>,
     last_clicked: Option<(TargetBinding, isize)>,
+    cancel: Option<Arc<AtomicBool>>,
+}
+
+fn check_cancel(cancel: Option<&AtomicBool>) -> Result<(), String> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Err("Request cancelled".into());
+    }
+    Ok(())
 }
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
@@ -537,7 +547,12 @@ impl WinInput {
             readback = self.begin_readback(h, target);
         }
 
+        let mut pressed = 0usize;
         for m in msgs {
+            // Finish a down/up sequence already started before cancelling.
+            if pressed == 0 {
+                check_cancel(self.cancel.as_deref())?;
+            }
             match m {
                 Msg::Mouse { msg, x, y, wparam } => {
                     let screen = POINT {
@@ -564,6 +579,12 @@ impl WinInput {
                         let _ = ScreenToClient(h, &mut client);
                     }
                     post(h, msg, wparam, background::point_lparam(client.x, client.y))?;
+                    match msg {
+                        background::WM_LBUTTONDOWN | background::WM_RBUTTONDOWN | background::WM_MBUTTONDOWN => {
+                            pressed += 1;
+                        }
+                        _ => pressed = pressed.saturating_sub(1),
+                    }
                 }
                 Msg::Wheel { msg, x, y, delta } => {
                     let screen = POINT {
@@ -588,9 +609,15 @@ impl WinInput {
                     let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) };
                     let extended = keys::EXTENDED_VKS.contains(&vk);
                     post(h, msg, vk as usize, background::key_lparam(msg, scan, extended))?;
+                    if msg == background::WM_KEYDOWN {
+                        pressed += 1;
+                    } else {
+                        pressed = pressed.saturating_sub(1);
+                    }
                 }
                 Msg::Char { unit } => {
                     let h = Self::resolve_key_hwnd(uia, &mut focus, target, self.last_clicked, true)?;
+                    check_cancel(self.cancel.as_deref())?;
                     post(h, background::WM_CHAR, unit as usize, 1)?;
                 }
                 Msg::Sleep { ms } => std::thread::sleep(Duration::from_millis(ms)),
@@ -600,15 +627,21 @@ impl WinInput {
         if let Some(h) = clicked_now {
             self.last_clicked = Some((target, h));
         }
+        check_cancel(self.cancel.as_deref())?;
         if let (Some(expected), Some(rb), Some(uia)) = (expected.as_deref(), readback, self.uia.as_ref()) {
             background::verify_typed(
                 &rb.before,
                 expected,
-                &mut || rb.read_after(uia, target),
-                &mut || rb.thread_answers(),
+                &mut || {
+                    check_cancel(self.cancel.as_deref())
+                        .ok()
+                        .and_then(|()| rb.read_after(uia, target))
+                },
+                &mut || check_cancel(self.cancel.as_deref()).is_ok() && rb.thread_answers(),
                 &mut |ms| std::thread::sleep(Duration::from_millis(ms)),
             )?;
         }
+        check_cancel(self.cancel.as_deref())?;
         Ok("pid-events")
     }
 }
@@ -725,6 +758,8 @@ impl WinInput {
         let front = || unsafe { GetForegroundWindow() }.0 as isize;
         let on_target = |w: isize| target.is_none_or(|t| owned_by(HWND(w as *mut _), t));
         let mut watch = keys::TypingWatch::new(&user_input, &modifiers, &front, &on_target);
+        let cancel = self.cancel.as_deref();
+        check_cancel(cancel)?;
         let driven = keys::drive(
             events,
             screen,
@@ -733,7 +768,9 @@ impl WinInput {
             &mut send,
             &mut |ms| std::thread::sleep(Duration::from_millis(ms)),
             &mut |ms, held| {
+                check_cancel(cancel)?;
                 std::thread::sleep(Duration::from_millis(ms));
+                check_cancel(cancel)?;
                 watch.check(held)
             },
         );
@@ -748,12 +785,17 @@ impl Input for WinInput {
         "win32"
     }
 
+    fn set_cancel_flag(&mut self, cancel: Arc<AtomicBool>) {
+        self.cancel = Some(cancel);
+    }
+
     fn post(
         &mut self,
         events: &[PlannedEvent],
         mode: Mode,
         target: Option<TargetBinding>,
     ) -> Result<&'static str, String> {
+        check_cancel(self.cancel.as_deref())?;
         match mode {
             Mode::Background => self.background(events, target.ok_or("no_target_app")?),
             Mode::Drive => self.drive(events, target),

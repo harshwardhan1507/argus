@@ -47,12 +47,12 @@ public static class FreefallSmokeControls {
 }
 '@
 
-function Wait-ForValue([string] $Description, [scriptblock] $Probe) {
+function Wait-ForValue([string] $Description, [scriptblock] $Probe, [int] $PollMs = 100) {
   $Deadline = [DateTime]::UtcNow.AddSeconds(30)
   do {
     $Value = & $Probe
     if ($Value) { return $Value }
-    Start-Sleep -Milliseconds 100
+    Start-Sleep -Milliseconds $PollMs
   } while ([DateTime]::UtcNow -lt $Deadline)
   throw "Timed out waiting for $Description"
 }
@@ -111,6 +111,19 @@ try {
     if ($Conn) { [int]$Conn.LocalPort }
   }
   $BaseUrl = "http://127.0.0.1:$Port"
+  $State = Wait-ForValue "the desktop UI state" {
+    try { Get-DesktopState $BaseUrl } catch { $null }
+  }
+  if ($State.talk_keys -cne "Ctrl+Shift+Space") { throw "The primary push-to-talk hotkey was not registered" }
+  Start-Sleep -Milliseconds 750
+  if (Get-CimInstance Win32_Process -Filter "Name='msedge.exe'" |
+      Where-Object { $_.CommandLine -like "*--app=*$BaseUrl*" }) {
+    throw "The first launch opened Settings instead of staying in the tray"
+  }
+  Write-Host "Start menu: launched quietly with Ctrl+Shift+Space registered"
+
+  # An explicit second launch opens Settings in the existing tray instance.
+  Start-Process -FilePath $Shortcut
   $ByProcess = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ProcessIdProperty, [int]$Process.Id)
   $Root = [Windows.Automation.AutomationElement]::RootElement
   $Window = Wait-ForValue "the ARGUS App window" {
@@ -129,9 +142,6 @@ try {
   $MainWindow = [IntPtr]$Window.Current.NativeWindowHandle
   Write-Host "Start menu: launched the installed ARGUS App"
 
-  $State = Wait-ForValue "the desktop UI state" {
-    try { Get-DesktopState $BaseUrl } catch { $null }
-  }
   if ($State.settings.model -cne "fake:demo") { throw "The desktop did not load the no-key demo model" }
   if ($State.settings.mode -cne "dry-run") {
     throw "The desktop did not load Dry-run mode"
@@ -156,11 +166,17 @@ try {
   Wait-ForValue "the second request to reach the brain" {
     @((Get-DesktopState $BaseUrl).history) -contains "> Stop the second offline demo"
   } | Out-Null
+  $StopLatency = [Diagnostics.Stopwatch]::StartNew()
   Send-DesktopAction $BaseUrl "/api/stop"
   Wait-ForValue "the Stop status" {
     $Current = Get-DesktopState $BaseUrl
     $Current.status -ceq "Interrupted" -and $Current.state -in @("cancelled", "idle")
-  } | Out-Null
+  } -PollMs 15 | Out-Null
+  $StopLatency.Stop()
+  if ($StopLatency.Elapsed.TotalMilliseconds -ge 200) {
+    throw ("Stop status took {0:N0} ms (target: under 200 ms)" -f $StopLatency.Elapsed.TotalMilliseconds)
+  }
+  Write-Host ("Stop status: {0:N0} ms" -f $StopLatency.Elapsed.TotalMilliseconds)
   Start-Sleep -Seconds 8
   if (@((Get-DesktopState $BaseUrl).history) -contains "Done: Stop the second offline demo") {
     throw "The stopped request reported completion"
