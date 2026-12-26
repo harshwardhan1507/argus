@@ -18,22 +18,13 @@ Add-Type -AssemblyName UIAutomationClient
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
-using System.Text;
 
 public static class FreefallSmokeControls {
-    const uint WM_SETTEXT = 0x000c;
-    const uint WM_GETTEXT = 0x000d;
+    const uint WM_CLOSE = 0x0010;
     const uint WM_COMMAND = 0x0111;
-    const uint SMTO_ABORTIFHUNG = 2;
 
     [DllImport("user32.dll")]
     public static extern IntPtr GetDlgItem(IntPtr window, int id);
-
-    [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW", CharSet = CharSet.Unicode)]
-    static extern IntPtr Read(IntPtr window, uint message, IntPtr wParam, StringBuilder buffer, uint flags, uint timeout, out IntPtr result);
-
-    [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW", CharSet = CharSet.Unicode)]
-    static extern IntPtr Write(IntPtr window, uint message, IntPtr wParam, string text, uint flags, uint timeout, out IntPtr result);
 
     [DllImport("user32.dll", EntryPoint = "PostMessageW", SetLastError = true)]
     static extern bool Post(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
@@ -44,22 +35,14 @@ public static class FreefallSmokeControls {
         return control;
     }
 
-    public static string Text(IntPtr window, int id) {
-        var buffer = new StringBuilder(8192);
-        if (Read(Control(window, id), WM_GETTEXT, (IntPtr)buffer.Capacity, buffer, SMTO_ABORTIFHUNG, 3000, out _) == IntPtr.Zero)
-            throw new InvalidOperationException("Cannot read control " + id);
-        return buffer.ToString();
-    }
-
-    public static void SetText(IntPtr window, int id, string text) {
-        if (Write(Control(window, id), WM_SETTEXT, IntPtr.Zero, text, SMTO_ABORTIFHUNG, 3000, out IntPtr result) == IntPtr.Zero || result == IntPtr.Zero)
-            throw new InvalidOperationException("Cannot set text for control " + id);
-    }
-
     public static void Click(IntPtr window, int id) {
         // BN_CLICKED is zero, so wParam contains just the ID.
         if (!Post(window, WM_COMMAND, (IntPtr)id, Control(window, id)))
             throw new InvalidOperationException("Cannot invoke button " + id);
+    }
+
+    public static void Close(IntPtr window) {
+        if (window != IntPtr.Zero) Post(window, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
     }
 }
 '@
@@ -72,6 +55,24 @@ function Wait-ForValue([string] $Description, [scriptblock] $Probe) {
     Start-Sleep -Milliseconds 100
   } while ([DateTime]::UtcNow -lt $Deadline)
   throw "Timed out waiting for $Description"
+}
+
+function Get-DesktopState([string] $BaseUrl) {
+  Invoke-RestMethod -Method Get -Uri "$BaseUrl/api/state" -TimeoutSec 5
+}
+
+function Send-DesktopAction([string] $BaseUrl, [string] $Path, [hashtable] $Body = @{}) {
+  $Params = @{
+    Method = "Post"
+    Uri = "$BaseUrl$Path"
+    Headers = @{ Origin = $BaseUrl }
+    TimeoutSec = 5
+  }
+  if ($Body.Count -gt 0) {
+    $Params.ContentType = "application/x-www-form-urlencoded"
+    $Params.Body = $Body
+  }
+  Invoke-RestMethod @Params | Out-Null
 }
 
 if (Get-Process -Name freefall-app -ErrorAction SilentlyContinue) { throw "A Freefall App process already exists" }
@@ -93,6 +94,7 @@ $Environment = @{
 $SavedEnvironment = @{}
 $Process = $null
 $MainWindow = [IntPtr]::Zero
+$BaseUrl = $null
 try {
   foreach ($Name in $Environment.Keys) {
     $SavedEnvironment[$Name] = [Environment]::GetEnvironmentVariable($Name, "Process")
@@ -103,32 +105,39 @@ try {
     Get-Process -Name freefall-app -ErrorAction SilentlyContinue |
       Where-Object { $_.Path -eq $Exe } | Select-Object -First 1
   }
+  $Port = Wait-ForValue "the Freefall UI endpoint" {
+    $Conn = Get-NetTCPConnection -OwningProcess $Process.Id -State Listen -ErrorAction SilentlyContinue |
+      Where-Object { $_.LocalAddress -eq "127.0.0.1" } | Select-Object -First 1
+    if ($Conn) { [int]$Conn.LocalPort }
+  }
+  $BaseUrl = "http://127.0.0.1:$Port"
   $ByProcess = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ProcessIdProperty, [int]$Process.Id)
   $Root = [Windows.Automation.AutomationElement]::RootElement
   $Window = Wait-ForValue "the Freefall App window" {
-    $Root.FindAll([Windows.Automation.TreeScope]::Children, $ByProcess) |
-      Where-Object { [FreefallSmokeControls]::GetDlgItem([IntPtr]$_.Current.NativeWindowHandle, 101) -ne [IntPtr]::Zero } |
+    $Root.FindAll([Windows.Automation.TreeScope]::Children, [Windows.Automation.Condition]::TrueCondition) |
+      Where-Object {
+        $_.Current.NativeWindowHandle -ne 0 -and
+        $_.Current.ClassName -eq "Chrome_WidgetWin_1" -and
+        $_.Current.Name -match "^Freefall(\s|$)"
+      } |
+      Where-Object {
+        $Owner = Get-Process -Id $_.Current.ProcessId -ErrorAction SilentlyContinue
+        $Owner -and $Owner.ProcessName -eq "msedge"
+      } |
       Select-Object -First 1
   }
+  $MainWindow = [IntPtr]$Window.Current.NativeWindowHandle
   Write-Host "Start menu: launched the installed Freefall App"
 
-  # The Win32 controls are addressed by their dialog IDs. Some stock controls
-  # on the runner expose no UI Automation Value or Selection pattern.
-  $MainWindow = [IntPtr]$Window.Current.NativeWindowHandle
-  $Ask = 101
-  $History = 105
-  $Send = 1
-  $Stop = 102
-  $Status = 104
-  $Model = 106
-  $Mode = 103
-  if ([FreefallSmokeControls]::Text($MainWindow, $Model) -cne "fake:demo") { throw "The desktop did not load the no-key demo model" }
-  if ([FreefallSmokeControls]::Text($MainWindow, $Mode) -notlike "Dry-run*") {
+  $State = Wait-ForValue "the desktop UI state" {
+    try { Get-DesktopState $BaseUrl } catch { $null }
+  }
+  if ($State.settings.model -cne "fake:demo") { throw "The desktop did not load the no-key demo model" }
+  if ($State.settings.mode -cne "dry-run") {
     throw "The desktop did not load Dry-run mode"
   }
   Write-Host "Desktop settings: no-key demo and Dry-run mode"
-  [FreefallSmokeControls]::SetText($MainWindow, $Ask, "Run the offline installation demo")
-  [FreefallSmokeControls]::Click($MainWindow, $Send)
+  Send-DesktopAction $BaseUrl "/api/task" @{ text = "Run the offline installation demo" }
   $Consent = Wait-ForValue "the first-request recipient disclosure" {
     foreach ($Candidate in $Root.FindAll([Windows.Automation.TreeScope]::Children, $ByProcess)) {
       $Copy = $Candidate.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)
@@ -138,39 +147,42 @@ try {
   [FreefallSmokeControls]::Click([IntPtr]$Consent.Current.NativeWindowHandle, 1)
   Write-Host "First-use recipient disclosure: shown and accepted"
   Wait-ForValue "the no-key demo completion" {
-    $Log = [FreefallSmokeControls]::Text($MainWindow, $History)
-    $Log.Contains("This is a dry run.") -and $Log.Contains("Done: Run the offline installation demo")
+    $History = @((Get-DesktopState $BaseUrl).history)
+    ($History -contains "This is a dry run.") -and ($History -contains "Done: Run the offline installation demo")
   } | Out-Null
   Write-Host "No-key demo: completed in Dry-run mode"
 
-  [FreefallSmokeControls]::SetText($MainWindow, $Ask, "Stop the second offline demo")
-  [FreefallSmokeControls]::Click($MainWindow, $Send)
+  Send-DesktopAction $BaseUrl "/api/task" @{ text = "Stop the second offline demo" }
   Wait-ForValue "the second request to reach the brain" {
-    [FreefallSmokeControls]::Text($MainWindow, $History).Contains("> Stop the second offline demo")
+    @((Get-DesktopState $BaseUrl).history) -contains "> Stop the second offline demo"
   } | Out-Null
-  [FreefallSmokeControls]::Click($MainWindow, $Stop)
-  Wait-ForValue "the Stop status" { [FreefallSmokeControls]::Text($MainWindow, $Status) -ceq "Stopped" } | Out-Null
+  Send-DesktopAction $BaseUrl "/api/stop"
+  Wait-ForValue "the Stop status" {
+    $Current = Get-DesktopState $BaseUrl
+    $Current.status -ceq "Interrupted" -and $Current.state -in @("cancelled", "idle")
+  } | Out-Null
   Start-Sleep -Seconds 8
-  if ([FreefallSmokeControls]::Text($MainWindow, $History).Contains("Done: Stop the second offline demo")) {
+  if (@((Get-DesktopState $BaseUrl).history) -contains "Done: Stop the second offline demo") {
     throw "The stopped request reported completion"
   }
-  [FreefallSmokeControls]::SetText($MainWindow, $Ask, "Run again after Stop")
-  [FreefallSmokeControls]::Click($MainWindow, $Send)
+  Send-DesktopAction $BaseUrl "/api/task" @{ text = "Run again after Stop" }
   Wait-ForValue "a fresh demo after Stop" {
-    [FreefallSmokeControls]::Text($MainWindow, $History).Contains("Done: Run again after Stop")
+    @((Get-DesktopState $BaseUrl).history) -contains "Done: Run again after Stop"
   } | Out-Null
   Write-Host "Stop: cancelled the in-flight demo and a subsequent request completed"
 } catch {
-  if ($MainWindow -ne [IntPtr]::Zero) {
+  if ($BaseUrl) {
     try {
-      Write-Warning ("Desktop status: " + [FreefallSmokeControls]::Text($MainWindow, 104))
-      Write-Warning ("Desktop demo history: " + [FreefallSmokeControls]::Text($MainWindow, 105))
+      $Current = Get-DesktopState $BaseUrl
+      Write-Warning ("Desktop status: " + $Current.status + " (" + $Current.state + ")")
+      Write-Warning ("Desktop demo history: " + (@($Current.history) -join " | "))
     } catch {
-      Write-Warning "The desktop window was unavailable for diagnostics"
+      Write-Warning "The desktop UI endpoint was unavailable for diagnostics"
     }
   }
   throw
 } finally {
+  if ($MainWindow -ne [IntPtr]::Zero) { [FreefallSmokeControls]::Close($MainWindow) }
   if ($Process) { Stop-Process -InputObject $Process -ErrorAction SilentlyContinue; $null = $Process.WaitForExit(5000) }
   foreach ($Name in $SavedEnvironment.Keys) {
     [Environment]::SetEnvironmentVariable($Name, $SavedEnvironment[$Name], "Process")
