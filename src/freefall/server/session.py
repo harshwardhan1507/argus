@@ -1161,7 +1161,12 @@ class Session:
     def planner_provider(self, spec):
         # Scope the warm CLI conversation to one owner session and its default planner.
         vendor, _ = split_spec(spec)
-        if not self.owner or self.platform != "windows" or spec != self.cfg.provider or vendor not in {"agy", "antigravity"}:
+        if (
+            not self.owner
+            or self.platform != "windows"
+            or spec != self.cfg.provider
+            or vendor not in {"agy", "antigravity"}
+        ):
             return get_provider(spec, self.cfg)
         if self._agy_planner is None:
             self._agy_planner = get_provider(spec, self.cfg)
