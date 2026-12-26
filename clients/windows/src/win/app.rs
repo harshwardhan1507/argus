@@ -54,7 +54,7 @@ use windows::core::{HSTRING, PCWSTR, w};
 
 use crate::app::{self, RequestUpdate, Settings, ToUi, ToWorker};
 use crate::cursor_mask::{CURSOR_ALPHA, CURSOR_H, CURSOR_OUTLINE, CURSOR_TIP_X, CURSOR_TIP_Y, CURSOR_W};
-use crate::fsm::{AgentState, StateMachine};
+use crate::fsm::{AgentState, CommandRecord, StateMachine};
 use crate::jarvis::{self, ActionKind};
 use crate::motion::{BezierTrajectory, MotionMetrics, Point2, window_ack_point};
 use crate::settings_ui::{self, SettingsServer, UiAction, UiSnapshot};
@@ -222,8 +222,110 @@ fn append_telemetry(ui: &mut Ui) {
         return;
     }
     ui.last_written_rec = last.req_id;
-    if let Ok(record) = serde_json::from_str(&last.to_json()) {
-        append_log(&record);
+    append_log(&command_log_record(last));
+}
+
+fn command_log_record(record: &CommandRecord) -> Value {
+    let source = match record.source.as_str() {
+        "text" => "text",
+        "voice" => "voice",
+        "voice_test" => "voice_test",
+        _ => "other",
+    };
+    let stages: Vec<_> = record
+        .stages
+        .iter()
+        .map(|stage| json!({"state": stage.state, "ms": stage.duration_ms}))
+        .collect();
+    json!({
+        "req_id": record.req_id,
+        "source": source,
+        "outcome": record.outcome,
+        "total_ms": record.total_ms,
+        "stages": stages,
+    })
+}
+
+fn voice_log_record(event: &Value, req_id: u64, state: AgentState, time_ms: u64) -> Value {
+    let kind = event["event"].as_str().unwrap_or_default();
+    let kind = match kind {
+        "action_execution"
+        | "brain_reply"
+        | "cancelled"
+        | "capture_finished"
+        | "completed"
+        | "error"
+        | "first_audio_frame"
+        | "intent_recognized"
+        | "listen_idle"
+        | "microphone_detected"
+        | "microphone_initializing"
+        | "playback_finished"
+        | "playback_started"
+        | "recognition_failed"
+        | "recognition_ready"
+        | "recognition_started"
+        | "recording_ended"
+        | "recording_started"
+        | "speech_onset"
+        | "transcript"
+        | "tts_error"
+        | "tts_fallback"
+        | "tts_ready"
+        | "vad_test_finished"
+        | "wake_accepted"
+        | "wake_ready" => kind,
+        _ if kind == state.as_str() => state.as_str(),
+        _ => "other",
+    };
+    let mut record = json!({"event": kind, "req_id": req_id, "state": state.as_str(), "time_ms": time_ms});
+    for field in ["final_stt_ms", "first_audio_ms", "sapi_submit_ms", "tts_init_ms"] {
+        if let Some(value) = event[field].as_u64() {
+            record[field] = json!(value);
+        }
+    }
+    json!({"voice": record})
+}
+
+#[cfg(test)]
+mod telemetry_tests {
+    use super::*;
+
+    #[test]
+    fn persisted_command_keeps_timings_without_command_text() {
+        let record = CommandRecord {
+            req_id: 1,
+            source: "voice".into(),
+            command: "private command".into(),
+            outcome: "completed",
+            total_ms: 42,
+            stages: vec![crate::fsm::StageTiming {
+                state: "reasoning",
+                duration_ms: 42,
+            }],
+        };
+        assert_eq!(
+            command_log_record(&record),
+            json!({"req_id": 1, "source": "voice", "outcome": "completed", "total_ms": 42,
+                "stages": [{"state": "reasoning", "ms": 42}]}),
+        );
+    }
+
+    #[test]
+    fn persisted_voice_event_accepts_only_known_events_and_numeric_timings() {
+        let event = json!({"event": "transcript", "text": "private transcript", "reply": "private reply",
+            "message": "private path", "result": "private result", "provider": "custom config",
+            "final_stt_ms": 12, "first_audio_ms": "unexpected text"});
+        assert_eq!(
+            voice_log_record(&event, 1, AgentState::Transcribing, 123),
+            json!({"voice": {"event": "transcript", "req_id": 1, "state": "transcribing",
+                "time_ms": 123, "final_stt_ms": 12}}),
+        );
+        let unknown = json!({"event": "unexpected text"});
+        assert_eq!(
+            voice_log_record(&unknown, 1, AgentState::Idle, 123)["voice"]["event"],
+            "other"
+        );
     }
 }
 
@@ -1085,9 +1187,8 @@ fn cancel_talk(ui: &mut Ui) {
     }
 }
 
-fn diagnostic_event(ui: &mut Ui, mut event: Value) {
+fn diagnostic_event(ui: &mut Ui, event: Value) {
     let kind = event["event"].as_str().unwrap_or("").to_string();
-    let name = ui.fsm.state().as_str();
     let is_voice = ui.voice_event["request_id"].as_u64() == Some(ui.active_req);
     if is_voice {
         if let Some(fields) = event.as_object() {
@@ -1125,16 +1226,11 @@ fn diagnostic_event(ui: &mut Ui, mut event: Value) {
         ) {
             ui.voice_event["last_error"] = event["message"].clone();
         }
-        event["req_id"] = json!(ui.active_req);
-        event["state"] = json!(name);
-        event["time_ms"] = json!(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as u64
-        );
-        event.as_object_mut().unwrap().remove("text");
-        append_log(&json!({"voice": event}));
+        let time_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        append_log(&voice_log_record(&event, ui.active_req, ui.fsm.state(), time_ms));
     }
 }
 
@@ -1284,14 +1380,14 @@ fn record_motion(ui: &mut Ui, m: MotionMetrics) {
     while ui.motion_metrics.len() > 30 {
         ui.motion_metrics.pop_front();
     }
-    if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
-        let path = PathBuf::from(dir).join("Freefall").join("telemetry.jsonl");
-        let _ = path.parent().map(std::fs::create_dir_all);
-        use std::io::Write;
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-            let _ = writeln!(f, r#"{{"motion":{}}}"#, m.to_json());
-        }
-    }
+    append_log(&json!({"motion": {
+        "req_id": m.req_id,
+        "planned_ms": m.planned_ms,
+        "actual_ms": m.actual_ms,
+        "first_frame_ms": m.first_frame_ms,
+        "interrupted": m.interrupted,
+        "error_px": m.error_px,
+    }}));
 }
 
 /// Show an animated rounded glowing highlight rectangle around a REAL grounded window.
