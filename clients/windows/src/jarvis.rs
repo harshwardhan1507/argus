@@ -379,17 +379,38 @@ pub fn match_fast(text: &str) -> Option<FastAction> {
         && !["write a ", "write an ", "write me ", "write about ", "write code "]
             .iter()
             .any(|p| lower.starts_with(p))
-        && !lower.contains(" in ")
-        && !lower.contains(" into ")
     {
-        let mut action = local("Writing in Notepad…", ActionKind::Write);
-        // Keep literal punctuation that the command matcher normally trims.
         let literal = text.trim();
         let start = literal.find(&clean)? + prefix.len();
-        action.target = literal.get(start..)?.trim().to_owned();
-        action.subject = "Notepad".into();
-        action.verify_exes = vec!["notepad"];
-        return Some(action);
+        let raw_rest = literal.get(start..)?.trim();
+        let rest_lower = raw_rest.trim_end_matches(['.', '!', '?']).to_ascii_lowercase();
+        // Allow explicit "in notepad" / "into the notepad" suffixes (e.g. "write 1 2 3 4 5 6 in notepad").
+        let stripped = [
+            " in the notepad",
+            " into the notepad",
+            " in notepad",
+            " into notepad",
+            " in the note pad",
+            " in note pad",
+        ]
+        .iter()
+        .find_map(|sfx| {
+            let body = rest_lower.strip_suffix(sfx)?;
+            let trimmed_end = body.len();
+            raw_rest.get(..trimmed_end).map(|s| s.trim_end_matches([',', ' ']))
+        });
+        let target_text = match stripped {
+            Some(body) => body,
+            None if !lower.contains(" in ") && !lower.contains(" into ") => raw_rest,
+            None => return None,
+        };
+        if !target_text.is_empty() {
+            let mut action = local("Writing in Notepad…", ActionKind::Write);
+            action.target = target_text.to_owned();
+            action.subject = "Notepad".into();
+            action.verify_exes = vec!["notepad"];
+            return Some(action);
+        }
     }
 
     // Deterministic window management actions (English + Hinglish).
@@ -723,7 +744,7 @@ fn known_open(name: &str) -> Option<FastAction> {
                 vec!["chrome", "msedge", "firefox", "brave"],
                 vec!["reddit"],
             ),
-            "notepad" | "note pad" => (
+            "notepad" | "note pad" | "node pad" | "notepads" | "note pads" => (
                 "Notepad",
                 ActionKind::Launch,
                 "notepad",
@@ -972,6 +993,12 @@ mod tests {
         }
         assert!(match_fast("right one two three").is_none());
         assert_eq!(match_fast("write one two three").unwrap().target, "one two three");
+        assert_eq!(
+            match_fast("write 1 2 3 4 5 6 in notepad").unwrap().target,
+            "1 2 3 4 5 6"
+        );
+        assert_eq!(match_fast("type hello into the notepad").unwrap().target, "hello");
+        assert!(match_fast("write hello in chrome").is_none());
     }
 
     #[test]

@@ -3634,21 +3634,30 @@ fn run_inner() -> Result<(), String> {
         w!("FreefallConfirm"),
         "ARGUS asks first",
         WS_POPUP | WS_CAPTION | WS_BORDER,
-        [40, 40, 510, 245],
+        [120, 120, 580, 300],
         Some(main),
         false,
     )?;
     apply_dark_frame(confirm);
     unsafe {
+        let mut client = RECT::default();
+        let _ = GetClientRect(confirm, &mut client);
+        let cw = (client.right - client.left).max(460);
+        let ch = (client.bottom - client.top).max(200);
+        let pad = 18;
+        let btn_w = 108;
+        let btn_h = 36;
+        let btn_y = ch - pad - btn_h;
+        let edit_h = (btn_y - pad - 14).max(100);
         let _ = CreateWindowExW(
             Default::default(),
             w!("EDIT"),
             w!(""),
             WS_CHILD | WS_VISIBLE | WS_VSCROLL | WINDOW_STYLE((ES_READONLY | ES_MULTILINE) as u32),
-            16,
-            14,
-            470,
-            135,
+            pad,
+            pad,
+            cw - pad * 2,
+            edit_h,
             Some(confirm),
             Some(HMENU(ID_STATUS as usize as *mut _)),
             None,
@@ -3659,10 +3668,10 @@ fn run_inner() -> Result<(), String> {
             w!("STATIC"),
             w!(""),
             WS_CHILD | WS_VISIBLE,
-            16,
-            170,
-            240,
-            28,
+            pad,
+            btn_y + 8,
+            (cw - pad * 3 - btn_w * 2 - 12).max(120),
+            26,
             Some(confirm),
             Some(HMENU(ID_COUNTDOWN as usize as *mut _)),
             None,
@@ -3673,10 +3682,10 @@ fn run_inner() -> Result<(), String> {
             w!("BUTTON"),
             w!("Cancel"),
             WINDOW_STYLE(BS_PUSHBUTTON as u32) | WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-            280,
-            162,
-            96,
-            32,
+            cw - pad - btn_w * 2 - 12,
+            btn_y,
+            btn_w,
+            btn_h,
             Some(confirm),
             Some(HMENU(ID_CANCEL as usize as *mut _)),
             None,
@@ -3687,10 +3696,10 @@ fn run_inner() -> Result<(), String> {
             w!("BUTTON"),
             w!("Allow"),
             WINDOW_STYLE(BS_PUSHBUTTON as u32) | WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-            386,
-            162,
-            96,
-            32,
+            cw - pad - btn_w,
+            btn_y,
+            btn_w,
+            btn_h,
             Some(confirm),
             Some(HMENU(ID_NOW as usize as *mut _)),
             None,

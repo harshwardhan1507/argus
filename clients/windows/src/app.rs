@@ -22,8 +22,8 @@ pub const DEFAULT_FAST_MODEL: &str = "nvidia:nvidia/nemotron-3.5-bolt-e4b";
 pub const DEFAULT_FALLBACK_MODEL: &str = "groq:qwen/qwen3.8-27b";
 /// Scripted demo model (no key and no network).
 pub const DEMO_MODEL: &str = "fake:demo";
-/// Confirmation countdown, seconds: as the macOS app (Settings > Safety, 1-10, default 3).
-pub const COUNTDOWN_S: f64 = 3.0;
+/// Confirmation countdown, seconds: generous enough to read and click Allow/Cancel (fails safe at 0).
+pub const COUNTDOWN_S: f64 = 10.0;
 /// Where saved keys live in Windows Credential Manager: `ARGUS:<ENV NAME>`.
 pub const CREDENTIAL_PREFIX: &str = "ARGUS:";
 

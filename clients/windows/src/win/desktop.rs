@@ -440,6 +440,7 @@ fn tab(t: &Target, open: bool, mode: Mode, cancel: &Arc<AtomicBool>) -> Result<S
         .into());
     }
     if prompted {
+        let _ = t.activate(cancel);
         return Ok("Notepad is waiting for you to save changes before closing the tab".into());
     }
     if t.exe == "notepad" && t.live() {
@@ -472,6 +473,8 @@ pub(super) fn perform(t: &Target, action: &FastAction, mode: Mode, cancel: &Arc<
                 prompted || !t.live()
             });
             if prompted {
+                // Bring Notepad forward so the user can see and resolve its Save changes dialog.
+                let _ = t.activate(cancel);
                 Ok("Notepad is waiting for you to save changes before closing the window".into())
             } else if responded {
                 Ok(format!("Closed {}", t.exe))
