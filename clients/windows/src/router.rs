@@ -1,5 +1,6 @@
 //! Deterministic routing for requests that need a provider.
 
+#[cfg(test)]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct RemoteRoute<'a> {
     pub(crate) model: &'a str,
@@ -15,19 +16,31 @@ pub(crate) fn gemini_spec(value: &str, vendor: &str) -> bool {
     })
 }
 
+fn safe_model_suffix(model: &str, allow_colon: bool) -> bool {
+    !model.is_empty()
+        && model.len() <= 100
+        && !model.contains("..")
+        && !model.starts_with('/')
+        && !model.ends_with('/')
+        && model
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._/".contains(&b) || (allow_colon && b == b':'))
+}
+
 pub(crate) fn fast_model_spec(value: &str) -> bool {
     if gemini_spec(value, "gemini") {
         return true;
     }
     value.split_once(':').is_some_and(|(name, model)| {
-        name == "nvidia"
-            && !model.is_empty()
-            && model.len() <= 100
-            && !model.contains("..")
-            && !model.starts_with('/')
-            && !model.ends_with('/')
-            && model.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._/".contains(&b))
+        matches!(name, "nvidia" | "groq" | "openrouter") && safe_model_suffix(model, name == "openrouter")
     })
+}
+
+pub(crate) fn fallback_model_spec(value: &str) -> bool {
+    fast_model_spec(value)
+        || value.split_once(':').is_some_and(|(name, model)| {
+            matches!(name, "openai" | "anthropic" | "deepseek") && safe_model_suffix(model, false)
+        })
 }
 
 #[cfg(test)]
@@ -38,6 +51,7 @@ pub(crate) fn remote<'a>(text: &str, primary: &'a str, fast: &'a str) -> RemoteR
 /// Route a remote request, mandatorily keeping any turn with screenshots on
 /// `primary` (e.g. `nvidia:nvidia/nemotron-3.5-super-vl-120b-a12b`) so it
 /// never hits a text-only fast model (e.g. `bolt-e4b`).
+#[cfg(test)]
 pub(crate) fn remote_with_images<'a>(text: &str, primary: &'a str, fast: &'a str, has_images: bool) -> RemoteRoute<'a> {
     let default = RemoteRoute {
         model: primary,
@@ -267,5 +281,14 @@ mod tests {
                 fallback: Some(primary)
             }
         );
+    }
+
+    #[test]
+    fn cloud_first_groq_gpt_oss_and_openrouter_free_specs_are_accepted() {
+        assert!(fast_model_spec("groq:openai/gpt-oss-20b"));
+        assert!(fast_model_spec("groq:openai/gpt-oss-120b"));
+        assert!(fast_model_spec("openrouter:openai/gpt-oss-20b:free"));
+        assert!(!fast_model_spec("openai:gpt-4o-mini"));
+        assert!(fallback_model_spec("openrouter:nvidia/nemotron-nano-12b-v2-vl:free"));
     }
 }

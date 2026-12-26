@@ -547,6 +547,32 @@ pub fn records(events: &[PlannedEvent], screen: VirtualScreen) -> Result<Vec<Rec
     records_with(events, screen, &|_| None)
 }
 
+/// Remap logical left/right mouse button flags when Windows has swapped mouse buttons (`SM_SWAPBUTTON`).
+pub fn apply_mouse_swap(records: &mut [Record], swapped: bool) {
+    if !swapped {
+        return;
+    }
+    for r in records {
+        if let Record::Mouse { flags, .. } = r {
+            let orig = *flags;
+            let mut next = orig & !(0x0002 | 0x0004 | 0x0008 | 0x0010);
+            if orig & 0x0002 != 0 {
+                next |= 0x0008;
+            }
+            if orig & 0x0004 != 0 {
+                next |= 0x0010;
+            }
+            if orig & 0x0008 != 0 {
+                next |= 0x0002;
+            }
+            if orig & 0x0010 != 0 {
+                next |= 0x0004;
+            }
+            *flags = next;
+        }
+    }
+}
+
 /// [`records`] with a keyboard layout: `layout` answers VkKeyScanExW for a
 /// punctuation key on the target's layout (None: no layout, refuse).
 pub fn records_with(

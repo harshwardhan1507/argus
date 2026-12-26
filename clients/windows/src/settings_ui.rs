@@ -97,7 +97,7 @@ fn snapshot_json(s: &UiSnapshot) -> String {
     hist.push(']');
     let v = &s.settings.visual;
     format!(
-        r#"{{"status":{},"state":{},"talk_keys":{},"talking":{},"mic_level":{:.3},"voice":{},"inputs":{},"history":{},"settings":{{"model":{},"fast_model":{},"live_model":{},"mode":{},"drive_allowed":{},"voice_enabled":{},"control_enabled":{},"speak":{},"private":{},"stt":{},"input_device":{},"output_device":{},"listen_mode":{},"tts_engine":{},"tts_voice":{},"tts_speed":{},"tts_volume":{},"vad_sensitivity":{},"reduce_rumble":{},"endpoint_ms":{},"isle_theme":{},"smoke_opacity":{},"turbo_mode":{},"visual":{{"preset":{},"theme":{},"accent":{},"cursor_scale":{:.2},"cursor_speed":{:.2},"anim_intensity":{:.2},"motion_trail":{},"target_highlight":{},"opacity":{:.2},"sound_effects":{},"reduced_motion":{}}}}}}}"#,
+        r#"{{"status":{},"state":{},"talk_keys":{},"talking":{},"mic_level":{:.3},"voice":{},"inputs":{},"history":{},"settings":{{"model":{},"fast_model":{},"live_model":{},"fallback_model":{},"free_tier_only":{},"mode":{},"drive_allowed":{},"voice_enabled":{},"control_enabled":{},"speak":{},"private":{},"stt":{},"input_device":{},"output_device":{},"listen_mode":{},"tts_engine":{},"tts_voice":{},"tts_speed":{},"tts_volume":{},"vad_sensitivity":{},"reduce_rumble":{},"endpoint_ms":{},"isle_theme":{},"smoke_opacity":{},"turbo_mode":{},"visual":{{"preset":{},"theme":{},"accent":{},"cursor_scale":{:.2},"cursor_speed":{:.2},"anim_intensity":{:.2},"motion_trail":{},"target_highlight":{},"opacity":{:.2},"sound_effects":{},"reduced_motion":{}}}}}}}"#,
         json_escape(&s.status),
         json_escape(&s.state),
         json_escape(&s.talk_keys),
@@ -109,6 +109,8 @@ fn snapshot_json(s: &UiSnapshot) -> String {
         json_escape(&s.settings.model),
         json_escape(&s.settings.fast_model),
         json_escape(&s.settings.live_model),
+        json_escape(&s.settings.fallback_model),
+        s.settings.free_tier_only,
         json_escape(s.settings.mode.as_str()),
         s.settings.drive_allowed,
         s.settings.voice_enabled,
@@ -313,6 +315,7 @@ fn handle_conn(
             let info = serde_json::json!({
                 "api_keys_configured": {
                     "nvidia_nim":has("NVIDIA_API_KEY"), "groq":has("GROQ_API_KEY"),
+                    "openrouter":has("OPENROUTER_API_KEY"),
                     "gemini":has("GEMINI_API_KEY"), "openai":has("OPENAI_API_KEY")
                 },
                 "clis":{"agy":installed("agy"),"claude":installed("claude"),"codex":installed("codex")}
@@ -352,6 +355,10 @@ fn handle_conn(
                     "live_model" if v.trim().is_empty() || crate::router::gemini_spec(v.trim(), "gemini-live") => {
                         next.live_model = v.trim().to_string();
                     }
+                    "fallback_model" if v.trim().is_empty() || crate::router::fallback_model_spec(v.trim()) => {
+                        next.fallback_model = v.trim().to_string();
+                    }
+                    "free_tier_only" => next.free_tier_only = v != "false",
                     "mode" => next.mode = Mode::parse(v.trim()).unwrap_or(next.mode),
                     "private" => next.private = v.trim().to_string(),
                     "stt" if !v.trim().is_empty() => next.stt = v.trim().to_string(),
@@ -427,6 +434,34 @@ fn handle_conn(
             }
             cb(UiAction::Save { settings: next, key });
             respond(stream, "200 OK", "application/json", br#"{"ok":true}"#)
+        }
+        ("POST", "/api/integrations/test") => {
+            let prov = parse_form(&body)
+                .into_iter()
+                .find(|(k, _)| k == "provider")
+                .map(|(_, v)| v.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            let free_only = state.lock().map(|s| s.settings.free_tier_only).unwrap_or(true);
+            let spec = match prov.as_str() {
+                "groq" => crate::app::DEFAULT_FAST_MODEL,
+                "nvidia" | "nvidia_nim" => crate::app::DEFAULT_MODEL,
+                "openrouter" => "openrouter:nvidia/nemotron-3.5-lightning:free",
+                "gemini" => "gemini:gemini-2.5-flash",
+                _ => "",
+            };
+            if spec.is_empty() {
+                return respond(
+                    stream,
+                    "400 Bad Request",
+                    "application/json",
+                    br#"{"ok":false,"error":"Unsupported provider"}"#,
+                );
+            }
+            #[cfg(windows)]
+            let res = crate::win::text_qa::probe_provider(spec, free_only);
+            #[cfg(not(windows))]
+            let res = serde_json::json!({"ok":false,"error":"Provider probe requires Windows host"});
+            respond(stream, "200 OK", "application/json", res.to_string().as_bytes())
         }
         ("POST", "/api/task") => {
             let text = parse_form(&body)

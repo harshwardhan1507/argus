@@ -191,6 +191,11 @@ pub struct SessionCreate {
     pub capabilities: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub drive_consent: Option<bool>,
+    /// Whether the brain should ask before routine mutating actions.
+    /// `Some(false)` requires an authenticated owner proof on the brain side
+    /// and still keeps `always_ask` (credentials, payments, signatures) and deny rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmations: Option<bool>,
     /// macos, windows or linux; absent: the brain assumes its own OS.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub platform: Option<String>,

@@ -1800,3 +1800,62 @@ fn pointer_lines_on_an_expired_frame_fail_closed() {
     );
     assert_eq!(r[0]["ok"], json!(true), "{r:?}");
 }
+
+#[test]
+fn drive_mode_with_ax_foreground_separates_capture_from_accessibility_binding() {
+    let (client_end, brain_end) = mem_pair();
+    let (backends, h) = fakes::backends(None);
+    *h.ax_foreground.borrow_mut() = Some((APP, "Chrome".into()));
+    *h.tree.borrow_mut() = vec![button("Select", [20, 20, 80, 30], true)];
+
+    let mut cfg = ClientConfig::new("freefall-test/0.1");
+    cfg.mode = Mode::Drive;
+    cfg.drive_consent = true;
+    cfg.ax_foreground = true;
+
+    let mut brain = Brain(brain_end);
+    brain.say("session.created", json!({"session": "s_1", "brain": "freefall/0.2"}));
+    let mut c = Client::new(cfg, client_end, backends);
+    c.start(Duration::from_secs(1)).unwrap();
+    let create = brain.expect("session.create");
+    assert_eq!(create["target_app"], Value::Null);
+    assert!(
+        create["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("ax.elements")),
+        "Drive ax_foreground must declare ax.elements: {create:?}"
+    );
+
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    let elements = brain.expect("ax.elements");
+    assert_eq!(elements["table"], json!("t1"));
+    assert_eq!(elements["elements"][0]["title"], json!("Select"));
+    assert_eq!(h.plans.borrow().last().unwrap().keep, None, "full-screen capture kept");
+
+    // Pressing element #1 works while foreground still belongs to APP.
+    let res = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id": "e1", "line": "press #1", "mode": "drive", "element": {"n": 1, "table": "t1"}}]),
+    );
+    assert_eq!(res[0]["ok"], json!(true), "{res:?}");
+    assert_eq!(res[0]["observed"]["uncertain"], json!(false));
+
+    // If foreground changes to another process before press #1, fail closed with stale_target.
+    *h.ax_foreground.borrow_mut() = Some((
+        TargetBinding {
+            pid: 9999,
+            start_time: 2,
+        },
+        "Other".into(),
+    ));
+    let res2 = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id": "e2", "line": "press #1", "mode": "drive", "element": {"n": 1, "table": "t1"}}]),
+    );
+    assert_eq!(res2[0]["error"], json!("stale_target"), "{res2:?}");
+}

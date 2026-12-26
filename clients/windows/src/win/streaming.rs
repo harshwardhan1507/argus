@@ -20,6 +20,7 @@ struct Request {
     report: Arc<Reporter<'static>>,
     result: SyncSender<Result<String, String>>,
     stable_frames: Arc<AtomicU64>,
+    fast_complete: Arc<AtomicBool>,
 }
 
 pub(super) struct StreamWorker(SyncSender<Request>);
@@ -29,6 +30,7 @@ pub(super) struct Utterance {
     result: Receiver<Result<String, String>>,
     overrun: bool,
     stable_frames: Arc<AtomicU64>,
+    fast_complete: Arc<AtomicBool>,
 }
 
 impl StreamWorker {
@@ -98,6 +100,7 @@ impl StreamWorker {
         let (audio, input) = mpsc::sync_channel(192);
         let (outcome, result) = mpsc::sync_channel(1);
         let stable_frames = Arc::new(AtomicU64::new(0));
+        let fast_complete = Arc::new(AtomicBool::new(false));
         self.0
             .try_send(Request {
                 provider,
@@ -106,6 +109,7 @@ impl StreamWorker {
                 report,
                 result: outcome,
                 stable_frames: stable_frames.clone(),
+                fast_complete: fast_complete.clone(),
             })
             .map_err(|_| "Streaming recognizer is busy or unavailable")?;
         Ok(Utterance {
@@ -113,6 +117,7 @@ impl StreamWorker {
             result,
             overrun: false,
             stable_frames,
+            fast_complete,
         })
     }
 }
@@ -131,9 +136,16 @@ impl Utterance {
     /// Some microphone drivers raise the gain as soon as speech stops.
     /// Count stable *decoded* audio rather than wall time: a slow decoder,
     /// a blocked microphone or a queued packet cannot fake an endpoint.
+    /// Closed local commands endpoint quickly (~320 ms), while open-ended
+    /// dictation or search queries wait for the full configured endpoint.
     pub(super) fn stable_for(&self, endpoint_ms: u32) -> bool {
+        let min_ms = if self.fast_complete.load(Ordering::Acquire) {
+            endpoint_ms.min(320)
+        } else {
+            endpoint_ms.max(600)
+        };
         self.stable_frames.load(Ordering::Acquire).saturating_sub(1)
-            >= u64::from(endpoint_ms.max(600)) * u64::from(RATE) / 1000
+            >= u64::from(min_ms) * u64::from(RATE) / 1000
     }
 
     pub(super) fn push(&mut self, pcm: &[u8]) {
@@ -191,6 +203,9 @@ fn recognize(model: &sherpa::Recognizer, request: &Request) -> Result<String, St
                     let text = stream.text();
                     if text != partial {
                         last_change = decoded;
+                        request
+                            .fast_complete
+                            .store(crate::jarvis::is_fast_complete_partial(&text), Ordering::Release);
                     }
                     if !text.is_empty() && text != partial {
                         let mut event = json!({"event":"partial_transcript","text":text});

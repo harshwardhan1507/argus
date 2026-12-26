@@ -32,6 +32,9 @@ pub struct ClientConfig {
     pub scope: CaptureScope,
     pub drive_consent: bool,
     pub confirm: ConfirmPolicy,
+    /// Forwarded in `session.create` as `confirmations`. `Some(false)` enables
+    /// Autonomous/Turbo mode on the brain side while keeping `always_ask` and deny rules.
+    pub confirmations: Option<bool>,
     /// `platform` in session.create (macos, windows, linux): the brain plans
     /// ctrl shortcuts on Windows and Linux. From the client name by default.
     pub platform: Option<String>,
@@ -42,6 +45,9 @@ pub struct ClientConfig {
     /// Black out password manager windows in every frame (on by default;
     /// `--show-password-managers` turns it off).
     pub hide_password_managers: bool,
+    /// Scope accessibility element tables and actions to the active permitted
+    /// foreground application when running in unpinned `Drive` mode.
+    pub ax_foreground: bool,
 }
 
 impl ClientConfig {
@@ -52,9 +58,11 @@ impl ClientConfig {
             scope: CaptureScope::FullScreen { display: 1 },
             drive_consent: false,
             confirm: ConfirmPolicy::Deny,
+            confirmations: None,
             platform: platform_of(client_name).map(str::to_string),
             owner_token: None,
             hide_password_managers: true,
+            ax_foreground: false,
         }
     }
 }
@@ -196,8 +204,8 @@ pub struct Client<T: Transport> {
     seq: u32,
     frames: VecDeque<(u32, Mapping)>,
     guard: FrameGuard,
-    tables: VecDeque<(String, Vec<AxElement>)>,
-    last_table: Option<(Vec<AxElement>, [u32; 2])>,
+    tables: VecDeque<(String, TargetBinding, Vec<AxElement>)>,
+    last_table: Option<(TargetBinding, Vec<AxElement>, [u32; 2])>,
     table_serial: u32,
     arbiter: InputArbiter,
     /// Commands not finished yet, the running one first.
@@ -312,6 +320,18 @@ impl<T: Transport> Client<T> {
         self.cfg.scope.binding()
     }
 
+    /// Resolve the active accessibility target: pinned Private/Background
+    /// binding first, or the verified permitted foreground target in Drive.
+    fn ax_binding(&mut self) -> Option<TargetBinding> {
+        if let Some(binding) = self.binding() {
+            return Some(binding);
+        }
+        if self.cfg.ax_foreground && self.cfg.mode == Mode::Drive && self.live_audio.is_none() {
+            return self.b.ax.foreground_target().map(|(binding, _)| binding);
+        }
+        None
+    }
+
     /// Send `session.create` and wait for `session.created`.
     pub fn start(&mut self, timeout: Duration) -> Result<SessionCreated, String> {
         let mut modes = vec![Mode::DryRun];
@@ -323,8 +343,8 @@ impl<T: Transport> Client<T> {
             CaptureScope::FullScreen { .. } => None,
         };
         let mut capabilities = vec![CAPABILITIES[0].to_string()];
-        if target_app.is_some() {
-            capabilities.push(CAPABILITIES[1].to_string()); // element tables need a bound target
+        if target_app.is_some() || (self.cfg.ax_foreground && self.cfg.mode == Mode::Drive) {
+            capabilities.push(CAPABILITIES[1].to_string()); // element tables need a bound target or Drive foreground AX
         }
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();
@@ -347,6 +367,7 @@ impl<T: Transport> Client<T> {
             target_app,
             capabilities,
             drive_consent: (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent),
+            confirmations: self.cfg.confirmations,
             platform: self.cfg.platform.clone(),
             owner_nonce: None,
             owner_proof: None,
@@ -474,8 +495,12 @@ impl<T: Transport> Client<T> {
         while self.frames.len() > KEEP_FRAMES {
             self.frames.pop_front();
         }
-        if let Some(target) = self.binding() {
-            self.send_table(target, seq, plan.region, size)?;
+        if let Some(target) = self.ax_binding() {
+            if self.binding().is_some() {
+                self.send_table(target, seq, plan.region, size)?;
+            } else if let Err(e) = self.send_table(target, seq, plan.region, size) {
+                self.log.push(format!("foreground ax read skipped: {e}"));
+            }
         }
         Ok(true)
     }
@@ -483,8 +508,8 @@ impl<T: Transport> Client<T> {
     fn send_table(&mut self, target: TargetBinding, seq: u32, region: [f64; 4], size: [u32; 2]) -> Result<(), String> {
         let tree = self.b.ax.tree(target, region, size)?;
         let (elements, truncated) = privacy::element_table(&tree, target, size);
-        if self.last_table.as_ref() == Some(&(elements.clone(), size))
-            && let Some((table, _)) = self.tables.back()
+        if self.last_table.as_ref() == Some(&(target, elements.clone(), size))
+            && let Some((table, _, _)) = self.tables.back()
         {
             let table = table.clone();
             return self.send(
@@ -501,11 +526,11 @@ impl<T: Transport> Client<T> {
         }
         self.table_serial += 1;
         let table = format!("t{}", self.table_serial);
-        self.tables.push_back((table.clone(), elements.clone()));
+        self.tables.push_back((table.clone(), target, elements.clone()));
         while self.tables.len() > KEEP_TABLES {
             self.tables.pop_front();
         }
-        self.last_table = Some((elements.clone(), size));
+        self.last_table = Some((target, elements.clone(), size));
         self.send(
             ev::AX_ELEMENTS,
             &AxElements {
@@ -611,17 +636,27 @@ impl<T: Transport> Client<T> {
                 if self.live_audio.is_some() {
                     return Err("accessibility queries are disabled in voice-only Live mode".into());
                 }
-                // Only the bound target's elements; without one, nothing (no other app is read).
-                let (elements, frame) = match (self.binding(), self.frames.back().map(|(_, m)| *m)) {
+                // Only the bound (or verified foreground Drive) target's elements; without one, nothing.
+                let ax_target = self.ax_binding();
+                let (elements, frame) = match (ax_target, self.frames.back().map(|(_, m)| *m)) {
                     (Some(target), Some(m)) => {
-                        let tree = self.b.ax.tree(target, m.region, m.frame)?;
+                        let tree = if self.binding().is_some() {
+                            self.b.ax.tree(target, m.region, m.frame)?
+                        } else {
+                            self.b.ax.tree(target, m.region, m.frame).unwrap_or_default()
+                        };
                         (privacy::element_table(&tree, target, m.frame).0, Some(m.frame))
                     }
                     _ => (Vec::new(), None),
                 };
                 let app = match &self.cfg.scope {
                     CaptureScope::Private { name, .. } => Some(name.clone()),
-                    CaptureScope::FullScreen { .. } => None,
+                    CaptureScope::FullScreen { .. } => self
+                        .b
+                        .ax
+                        .foreground_target()
+                        .filter(|(b, _)| Some(*b) == ax_target)
+                        .map(|(_, name)| name),
                 };
                 self.send(
                     ev::AX_RESULT,
@@ -865,7 +900,7 @@ impl<T: Transport> Client<T> {
         if self.secure_focus {
             return true;
         }
-        let Some(target) = self.binding() else {
+        let Some(target) = self.ax_binding() else {
             return true;
         };
         let (clicked, m) = match self.clicked {
@@ -1036,7 +1071,10 @@ impl<T: Transport> Client<T> {
     }
 
     fn run_element(&mut self, c: &WireCommand, line: &Line) -> Result<Value, String> {
-        let target = self.binding().ok_or("no_target_app")?;
+        let pinned = self.binding();
+        if pinned.is_none() && !(self.cfg.ax_foreground && self.cfg.mode == Mode::Drive) {
+            return Err("no_target_app".into());
+        }
         let r = c.element.as_ref().ok_or("bad_command: element line without a table")?;
         let n = match line {
             Line::PressElement { n } | Line::TypeElement { n, .. } | Line::FocusElement { n } => *n,
@@ -1045,8 +1083,30 @@ impl<T: Transport> Client<T> {
         if n != r.n {
             return Err("bad_command: element id differs from the table reference".into());
         }
-        let (_, table) = self.tables.iter().find(|(t, _)| *t == r.table).ok_or("stale_target")?;
+        let (_, table_binding, table) = self
+            .tables
+            .iter()
+            .find(|(t, _, _)| *t == r.table)
+            .ok_or("stale_target")?;
+        let table_binding = *table_binding;
         let el = table.iter().find(|e| e.n == Some(n)).cloned().ok_or("stale_target")?;
+        let target = if let Some(pinned) = pinned {
+            if table_binding != pinned {
+                return Err("stale_target".into());
+            }
+            pinned
+        } else {
+            let current_fg = self
+                .b
+                .ax
+                .foreground_target()
+                .map(|(b, _)| b)
+                .ok_or("stale_target")?;
+            if current_fg != table_binding {
+                return Err("stale_target".into());
+            }
+            table_binding
+        };
         // Re-read: the element must still be there with the same role, name and frame.
         let m = self.frames.back().map(|(_, m)| *m).ok_or("no_frame_mapping")?;
         let tree = self.b.ax.tree(target, m.region, m.frame)?;
@@ -1131,7 +1191,8 @@ impl<T: Transport> Client<T> {
         }
         let via = self.b.ax.act(target, &current, &action)?;
         self.secure_focus = secure;
-        Ok(json!({ "via": via, "element": read_back }))
+        let uncertain = via == "ax-press-sent";
+        Ok(json!({ "via": via, "uncertain": uncertain, "element": read_back }))
     }
 
     /// Feed one user input event from the OS monitor. Esc twice stops the

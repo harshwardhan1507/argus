@@ -38,6 +38,7 @@
     el('sidebarSubText').textContent = state.talk_keys
     el('quietStartupToggle').checked = s.visual.sound_effects
     el('turboModeToggle').checked = !!s.turbo_mode
+    if (el('freeTierOnlyToggle')) el('freeTierOnlyToggle').checked = s.free_tier_only !== false
     el('fullscreenHideToggle').checked = s.visual.reduced_motion
     el('driveAllowed').checked = s.drive_allowed
     el('controlMode').querySelector('[value="drive"]').disabled = !s.drive_allowed
@@ -118,9 +119,12 @@
   }
 
   el('turboModeToggle').addEventListener('change', event => persist('turbo_mode', event.target.checked))
+  if (el('freeTierOnlyToggle')) {
+    el('freeTierOnlyToggle').addEventListener('change', event => persist('free_tier_only', event.target.checked))
+  }
   const fields = {
     endpointMs: 'endpoint_ms', controlMode: 'mode', listenMode: 'listen_mode',
-    modelSpec: 'model', fastModelSpec: 'fast_model'
+    modelSpec: 'model', fastModelSpec: 'fast_model', fallbackModelSpec: 'fallback_model'
   }
   for (const [id, key] of Object.entries(fields)) {
     el(id).addEventListener('change', event => {

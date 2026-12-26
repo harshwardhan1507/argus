@@ -13,21 +13,26 @@
 //! none of those patterns). One action is chosen in `uia::plan_act`; never a
 //! password field.
 
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
 use freefall_client_core::backend::{Accessibility, AxAction};
 use freefall_client_core::privacy::{AxNode, TargetBinding};
 use freefall_client_core::protocol::AxElement;
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::Win32::Foundation::{POINT, RECT};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
-    IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern, IUIAutomationSelectionItemPattern,
-    IUIAutomationTogglePattern, IUIAutomationValuePattern, TreeScope_Subtree, UIA_AutomationIdPropertyId,
-    UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId, UIA_ExpandCollapsePatternId,
-    UIA_HasKeyboardFocusPropertyId, UIA_HelpTextPropertyId, UIA_InvokePatternId, UIA_IsDialogPropertyId,
-    UIA_IsEnabledPropertyId, UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId,
-    UIA_NativeWindowHandlePropertyId, UIA_PROPERTY_ID, UIA_ProcessIdPropertyId, UIA_SelectionItemPatternId,
-    UIA_TogglePatternId, UIA_ValuePatternId, UIA_WindowIsModalPropertyId,
+    CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationCacheRequest, IUIAutomationElement,
+    IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern,
+    IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern, TreeScope_Subtree,
+    UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId,
+    UIA_ExpandCollapsePatternId, UIA_HasKeyboardFocusPropertyId, UIA_HelpTextPropertyId, UIA_InvokePatternId,
+    UIA_IsDialogPropertyId, UIA_IsEnabledPropertyId, UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId,
+    UIA_NamePropertyId, UIA_NativeWindowHandlePropertyId, UIA_PROPERTY_ID, UIA_ProcessIdPropertyId,
+    UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId, UIA_WindowIsModalPropertyId,
 };
-use windows::core::BSTR;
+use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, WindowFromPoint};
+use windows::core::{BSTR, Interface};
 
 use super::probe;
 use crate::uia::{self, Patterns, UiaAct, UiaElement, property};
@@ -50,9 +55,13 @@ const _: () = {
     assert!(UIA_NativeWindowHandlePropertyId.0 == property::NATIVE_WINDOW_HANDLE);
 };
 
-/// Bounds of one read, so a huge app cannot stall the session.
-const MAX_NODES: usize = 3000;
-const MAX_DEPTH: usize = 40;
+/// Bounds of one read, adapted from Opensky `windows-helper.cs` so large
+/// Chromium/Electron trees cannot stall the session.
+const MAX_NODES: usize = 512;
+const MAX_DEPTH: usize = 32;
+const UIA_TIMEOUT_MS: u32 = 1500;
+const WALK_BUDGET: Duration = Duration::from_millis(600);
+const PRESS_PATIENCE: Duration = Duration::from_millis(400);
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
     move |e| format!("uia: {what}: {e}")
@@ -106,8 +115,8 @@ pub struct WinAx {
     background: bool,
     uia: IUIAutomation,
     cache: IUIAutomationCacheRequest,
-    /// Live elements of the last read, indexed by `UiaElement::handle`.
-    store: Vec<IUIAutomationElement>,
+    /// Live elements + original screen rects of the last read, indexed by `UiaElement::handle`.
+    store: Vec<(IUIAutomationElement, [i64; 4])>,
     last: Vec<UiaElement>,
 }
 
@@ -115,8 +124,13 @@ impl WinAx {
     pub fn new(background: bool) -> Result<WinAx, String> {
         // SAFETY: COM is initialized (MTA) by win::init.
         unsafe {
-            let uia: IUIAutomation =
-                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).map_err(err("CUIAutomation"))?;
+            let uia: IUIAutomation = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
+                .or_else(|_| CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER))
+                .map_err(err("CUIAutomation"))?;
+            if let Ok(uia2) = uia.cast::<IUIAutomation2>() {
+                let _ = uia2.SetConnectionTimeout(UIA_TIMEOUT_MS);
+                let _ = uia2.SetTransactionTimeout(UIA_TIMEOUT_MS);
+            }
             let cache = uia.CreateCacheRequest().map_err(err("cache request"))?;
             for id in property::CACHED {
                 cache.AddProperty(UIA_PROPERTY_ID(id)).map_err(err("cache property"))?;
@@ -146,7 +160,13 @@ impl WinAx {
     }
 
     /// One cached element to the pure struct; its value read only when allowed.
-    fn read(&mut self, e: &IUIAutomationElement, under_password: bool, depth: usize) -> Result<UiaElement, String> {
+    fn read(
+        &mut self,
+        e: &IUIAutomationElement,
+        under_password: bool,
+        depth: usize,
+        deadline: Instant,
+    ) -> Result<UiaElement, String> {
         // SAFETY: cached reads on an element from this thread's UIA client.
         unsafe {
             let control_type = read_control_type(e); // unknown: "group", never listed as a control
@@ -192,6 +212,12 @@ impl WinAx {
             let is_password =
                 uia::resolve_is_password(cached_pw, current_pw, &class_name, is_dialog_like, &direct_refs);
             let r = e.CachedBoundingRectangle().unwrap_or_default();
+            let screen_rect = [
+                r.left as i64,
+                r.top as i64,
+                (r.right - r.left) as i64,
+                (r.bottom - r.top) as i64,
+            ];
             let mut out = UiaElement {
                 handle: self.store.len(),
                 control_type,
@@ -213,15 +239,13 @@ impl WinAx {
                 is_dialog,
                 is_modal,
                 // Screen rect for now; mapped to frame pixels by `tree`.
-                rect: [
-                    r.left as i64,
-                    r.top as i64,
-                    (r.right - r.left) as i64,
-                    (r.bottom - r.top) as i64,
-                ],
+                rect: screen_rect,
                 ..Default::default()
             };
-            self.store.push(e.clone());
+            self.store.push((e.clone(), screen_rect));
+            if Instant::now() >= deadline {
+                return Ok(out);
+            }
             if uia::reads_value(control_type, is_password, under_password)
                 && let Ok(p) = e.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
                 && let Ok(v) = p.CurrentValue()
@@ -230,15 +254,16 @@ impl WinAx {
             }
             if depth < MAX_DEPTH
                 && self.store.len() < MAX_NODES
+                && Instant::now() < deadline
                 && let Ok(children) = e.GetCachedChildren()
             {
                 let n = children.Length().unwrap_or(0);
                 for i in 0..n {
-                    if self.store.len() >= MAX_NODES {
+                    if self.store.len() >= MAX_NODES || Instant::now() >= deadline {
                         break;
                     }
                     if let Ok(c) = children.GetElement(i) {
-                        let child = self.read(&c, under_password || is_password, depth + 1)?;
+                        let child = self.read(&c, under_password || is_password, depth + 1, deadline)?;
                         out.children.push(child);
                     }
                 }
@@ -283,13 +308,63 @@ fn map_rects(e: &mut UiaElement, region: [f64; 4], frame: [u32; 2]) {
     }
 }
 
+fn invoke_with_patience(pattern: IUIAutomationInvokePattern) -> Result<&'static str, String> {
+    let raw = pattern.into_raw() as usize;
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        // SAFETY: WinAx lives in the process MTA; transferring one owned COM ref across MTA threads is valid.
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let pat = IUIAutomationInvokePattern::from_raw(raw as *mut _);
+            let _ = tx.send(pat.Invoke().map_err(|e| format!("uia: act: {e}")));
+        }
+    });
+    match rx.recv_timeout(PRESS_PATIENCE) {
+        Ok(Ok(())) => Ok("ax-press"),
+        Ok(Err(e)) => {
+            if e.contains("0x80131505") || e.contains("0x800705B4") || e.contains("0x8001011F") {
+                Ok("ax-press-sent")
+            } else {
+                Err(e)
+            }
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => Ok("ax-press-sent"),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err("uia: invoke helper stopped".into()),
+    }
+}
+
+fn center_unoccluded(rect: [i64; 4], target: TargetBinding) -> bool {
+    if rect[2] <= 0 || rect[3] <= 0 {
+        return false;
+    }
+    let pt = POINT {
+        x: (rect[0] + rect[2] / 2) as i32,
+        y: (rect[1] + rect[3] / 2) as i32,
+    };
+    unsafe {
+        let hit = WindowFromPoint(pt);
+        if hit.0.is_null() {
+            return false;
+        }
+        let root = GetAncestor(hit, GA_ROOT);
+        let root = if root.0.is_null() { hit } else { root };
+        let (owner_pid, _) = probe::owner_of(root);
+        owner_pid == target.pid && probe::start_time(owner_pid) == Some(target.start_time)
+    }
+}
+
 impl Accessibility for WinAx {
+    fn foreground_target(&mut self) -> Option<(TargetBinding, String)> {
+        super::desktop::Target::front().map(|t| (t.binding, t.exe))
+    }
+
     fn tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
         self.store.clear();
         self.last.clear();
         if probe::start_time(target.pid) != Some(target.start_time) {
             return Err("uia: the target app exited".into());
         }
+        let deadline = Instant::now() + WALK_BUDGET;
         // Only the target's own top-level windows: no other process is read.
         // File Explorer's desktop and taskbars are left out (winlist::ax_windows).
         let windows = probe::windows();
@@ -300,6 +375,9 @@ impl Accessibility for WinAx {
             .collect();
         let classes: Vec<(isize, &str)> = classes.iter().map(|(h, c)| (*h, c.as_str())).collect();
         for hwnd in winlist::ax_windows(&classes) {
+            if Instant::now() >= deadline || self.store.len() >= MAX_NODES {
+                break;
+            }
             // A Store app is read from its CoreWindow: the frame around it
             // belongs to the frame host, and to_ax drops other processes' nodes.
             let (pid, root) = probe::owner_of(probe::hwnd(hwnd));
@@ -311,7 +389,7 @@ impl Accessibility for WinAx {
                 Ok(r) => r,
                 Err(_) => continue, // closed between the list and the read
             };
-            let mut e = self.read(&root, false, 0)?;
+            let mut e = self.read(&root, false, 0, deadline)?;
             map_rects(&mut e, region, frame);
             self.last.push(e);
         }
@@ -331,9 +409,75 @@ impl Accessibility for WinAx {
         let found = uia::locate(&self.last, element, &start, target)
             .ok_or("stale_target")?
             .clone();
-        let live = self.store.get(found.handle).ok_or("stale_target")?.clone();
+        let (live, screen_rect) = self.store.get(found.handle).ok_or("stale_target")?.clone();
+        // Pre-dispatch live verification (Opensky sameTarget / Probe):
+        // ensure target PID, control type, name, enabled, non-password, and
+        // screen rect all still agree right before invoking anything.
+        if probe::start_time(target.pid) != Some(target.start_time) {
+            return Err("stale_target".into());
+        }
+        unsafe {
+            if live.CurrentProcessId().ok() != Some(target.pid as i32) {
+                return Err("stale_target".into());
+            }
+            let live_class = live
+                .CurrentClassName()
+                .map(|s| String::from_utf16_lossy(&s))
+                .unwrap_or_default();
+            if live.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(true)
+                || uia::is_password_class_name(&live_class)
+            {
+                return Err("secure_field".into());
+            }
+            if live.CurrentControlType().map(|c| c.0).ok() != Some(found.control_type) {
+                return Err("stale_target".into());
+            }
+            let live_name = live
+                .CurrentName()
+                .map(|s| String::from_utf16_lossy(&s))
+                .unwrap_or_default();
+            if live_name != found.name {
+                return Err("stale_target".into());
+            }
+            if live.CurrentIsOffscreen().map(|b| b.as_bool()).unwrap_or(true) {
+                return Err("stale_target".into());
+            }
+            if !live.CurrentIsEnabled().map(|b| b.as_bool()).unwrap_or(false)
+                && !matches!(action, AxAction::Focus)
+            {
+                return Err("element_disabled".into());
+            }
+            let live_rect: RECT = live.CurrentBoundingRectangle().map_err(|_| "stale_target")?;
+            let lw = (live_rect.right - live_rect.left) as i64;
+            let lh = (live_rect.bottom - live_rect.top) as i64;
+            let close = |a: i64, b: i64| (a - b).abs() <= 4;
+            if !close(live_rect.left as i64, screen_rect[0])
+                || !close(live_rect.top as i64, screen_rect[1])
+                || !close(lw, screen_rect[2])
+                || !close(lh, screen_rect[3])
+            {
+                return Err("stale_target".into());
+            }
+            if !self.background && !center_unoccluded([live_rect.left as i64, live_rect.top as i64, lw, lh], target) {
+                return Err("stale_target".into());
+            }
+        }
         let mut e = found;
         e.patterns = Self::patterns(&live);
+        if matches!(action, AxAction::Press)
+            && !e.is_password
+            && matches!(
+                uia::role(e.control_type),
+                "button" | "link" | "tab" | "menuitem" | "checkbox" | "radio" | "row"
+            )
+            && !e.patterns.invoke
+            && !e.patterns.toggle
+            && !e.patterns.selection_item
+            && !e.patterns.expand_collapse
+            && !e.patterns.default_action
+        {
+            return Err("pointer_required: element has no UIA invoke pattern".into());
+        }
         // The current text, to append to (never read for a password field:
         // plan_act refuses those before anything is read or written).
         let current = if matches!(action, AxAction::Insert(_)) && !e.is_password {
@@ -355,30 +499,47 @@ impl Accessibility for WinAx {
         };
         let act = uia::plan_act(&e, action, current.as_deref(), self.background)?;
         // SAFETY: pattern calls on a live element of the bound target.
-        unsafe {
-            match &act {
-                UiaAct::Invoke => live
-                    .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
-                    .and_then(|p| p.Invoke()),
-                UiaAct::Toggle => live
-                    .GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
-                    .and_then(|p| p.Toggle()),
-                UiaAct::Select => live
-                    .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
-                    .and_then(|p| p.Select()),
-                UiaAct::Expand => live
-                    .GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
-                    .and_then(|p| p.Expand()),
-                UiaAct::DefaultAction => live
-                    .GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(UIA_LegacyIAccessiblePatternId)
-                    .and_then(|p| p.DoDefaultAction()),
-                UiaAct::Focus => live.SetFocus(),
-                UiaAct::SetValue(v) => live
-                    .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-                    .and_then(|p| p.SetValue(&BSTR::from(v.as_str()))),
+        match &act {
+            UiaAct::Invoke => {
+                let pattern = unsafe { live.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) }
+                    .map_err(err("act"))?;
+                return invoke_with_patience(pattern);
             }
+            UiaAct::Toggle => unsafe {
+                live.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+                    .and_then(|p| p.Toggle())
+            }
+            .map_err(err("act"))?,
+            UiaAct::Select => unsafe {
+                live.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
+                    .and_then(|p| p.Select())
+            }
+            .map_err(err("act"))?,
+            UiaAct::Expand => unsafe {
+                live.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
+                    .and_then(|p| p.Expand())
+            }
+            .map_err(err("act"))?,
+            UiaAct::DefaultAction => unsafe {
+                live.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(UIA_LegacyIAccessiblePatternId)
+                    .and_then(|p| p.DoDefaultAction())
+            }
+            .map_err(err("act"))?,
+            UiaAct::Focus => unsafe { live.SetFocus() }.map_err(err("act"))?,
+            UiaAct::SetValue(v) => unsafe {
+                let p = live
+                    .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                    .map_err(err("act"))?;
+                p.SetValue(&BSTR::from(v.as_str())).map_err(err("act"))?;
+                let actual = p
+                    .CurrentValue()
+                    .map(|s| String::from_utf16_lossy(&s))
+                    .unwrap_or_default();
+                if actual != *v && !actual.ends_with(v.as_str()) {
+                    return Err("value_unverified: field did not retain inserted text".into());
+                }
+            },
         }
-        .map_err(err("act"))?;
         Ok(act.via())
     }
 }

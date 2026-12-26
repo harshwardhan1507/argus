@@ -49,12 +49,17 @@ pub enum AxAction {
 }
 
 pub trait Accessibility {
+    /// Resolve the current verified permitted foreground application target
+    /// when running without a pinned Private-mode binding (e.g. Drive mode).
+    fn foreground_target(&mut self) -> Option<(TargetBinding, String)> {
+        None
+    }
     /// The bound target's accessibility tree, rects in pixels of the frame
     /// that shows `region` at `frame` size. Reads only that process.
     /// Windows: UI Automation. Linux: AT-SPI.
     fn tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String>;
     /// Act on an element without the pointer (invoke, focus, set value).
-    /// Returns the `observed.via` value: ax-press, ax-focus, ax-insert, ax-value.
+    /// Returns the `observed.via` value: ax-press, ax-press-sent, ax-focus, ax-insert, ax-value.
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String>;
 }
 

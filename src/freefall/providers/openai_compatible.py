@@ -24,6 +24,7 @@ OLLAMA_THINK_OFF = {"reasoning_effort": "none", "think": False}
 TEXT_ONLY_MODELS = frozenset(
     {
         "openai/gpt-oss-20b",
+        "openai/gpt-oss-120b",
         "nvidia/nemotron-3.5-bolt-e4b",
     }
 )
@@ -96,6 +97,8 @@ class OpenAICompatibleProvider:
             and self.model == "nvidia/nemotron-3.5-super-vl-120b-a12b"
         ):
             p["chat_template_kwargs"] = {"enable_thinking": False}
+        elif self.concise_voice_answer and self.vendor == "groq" and "gpt-oss" in self.model:
+            p["reasoning_effort"] = "low"
         elif self.think_off:
             p.update(OLLAMA_THINK_OFF)
         elif self.reasoning_effort:
@@ -139,7 +142,7 @@ class OpenAICompatibleProvider:
                 raise ProviderError(f"{self.vendor} error: {redact_provider_text(msg)[:200]}")
             for choice in ev.get("choices") or []:
                 delta = choice.get("delta") or {}
-                if delta.get("reasoning_content"):
+                if delta.get("reasoning_content") or delta.get("reasoning"):
                     # Keep TTFT liveness alive while reasoning models think, without
                     # yielding reasoning text to the structured command parser.
                     self.last_liveness = time.monotonic()

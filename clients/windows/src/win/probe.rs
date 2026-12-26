@@ -3,20 +3,27 @@
 //! [`crate::winlist`]; this only reads the raw values.
 
 use std::ffi::c_void;
+use std::sync::OnceLock;
 
 use freefall_client_core::privacy::{ProcessProbe, WindowInfo};
-use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, RECT, WAIT_TIMEOUT};
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, PROPERTYKEY, RECT, WAIT_TIMEOUT};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
-use windows::Win32::System::Threading::{
-    GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-    QueryFullProcessImageNameW, WaitForSingleObject,
+use windows::Win32::Security::{
+    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+    TokenIntegrityLevel,
 };
+use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
+use windows::Win32::System::Threading::{
+    GetCurrentProcessId, GetProcessTimes, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, WaitForSingleObject,
+};
+use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GWL_EXSTYLE, GetClassNameW, GetWindowDisplayAffinity, GetWindowLongPtrW,
     GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_EX_APPWINDOW, WS_EX_LAYERED,
     WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
-use windows::core::{BOOL, PWSTR};
+use windows::core::{BOOL, GUID, PWSTR};
 
 use crate::winlist::{self, RawWindow};
 
@@ -80,6 +87,73 @@ pub fn image_path(pid: u32) -> Option<String> {
     // SAFETY: buf holds len u16s; len is updated to the written length.
     unsafe { QueryFullProcessImageNameW(p.0, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len) }.ok()?;
     Some(String::from_utf16_lossy(&buf[..len as usize]))
+}
+
+/// Integrity level RID (`SECURITY_MANDATORY_*_RID`) of `pid`, or `None` if unavailable.
+pub(crate) fn integrity_rid(pid: u32) -> Option<u32> {
+    let p = open(pid)?;
+    let mut token_raw = HANDLE::default();
+    if unsafe { OpenProcessToken(p.0, TOKEN_QUERY, &mut token_raw) }.is_err() {
+        return None;
+    }
+    let token = Process(token_raw);
+    let mut needed = 0u32;
+    let _ = unsafe { GetTokenInformation(token.0, TokenIntegrityLevel, None, 0, &mut needed) };
+    if needed == 0 || needed > 4096 {
+        return None;
+    }
+    let mut buf = vec![0u8; needed as usize];
+    if unsafe { GetTokenInformation(token.0, TokenIntegrityLevel, Some(buf.as_mut_ptr().cast()), needed, &mut needed) }
+        .is_err()
+    {
+        return None;
+    }
+    let label = unsafe { &*(buf.as_ptr() as *const TOKEN_MANDATORY_LABEL) };
+    let sid = label.Label.Sid;
+    if sid.0.is_null() {
+        return None;
+    }
+    let count = unsafe { *GetSidSubAuthorityCount(sid) };
+    if count == 0 {
+        return None;
+    }
+    Some(unsafe { *GetSidSubAuthority(sid, u32::from(count - 1)) })
+}
+
+/// True when `pid` is verified to run at a strictly higher UIPI integrity
+/// level than ARGUS itself (e.g. Administrator `0x3000` or UIAccess `0x2010`).
+pub(crate) fn is_higher_integrity(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    static SELF_RID: OnceLock<Option<u32>> = OnceLock::new();
+    let self_rid = SELF_RID
+        .get_or_init(|| integrity_rid(unsafe { GetCurrentProcessId() }))
+        .unwrap_or(0x2000);
+    integrity_rid(pid).is_some_and(|rid| rid > self_rid)
+}
+
+/// Read the OS-registered `System.AppUserModel.ID` (`PKEY_AppUserModel_ID`) from a window.
+pub(crate) fn window_aumid(h: HWND) -> Option<String> {
+    if h.0.is_null() {
+        return None;
+    }
+    const PKEY_AUMID: PROPERTYKEY = PROPERTYKEY {
+        fmtid: GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3),
+        pid: 5,
+    };
+    unsafe {
+        let store: IPropertyStore = SHGetPropertyStoreForWindow(h).ok()?;
+        let mut prop = store.GetValue(&PKEY_AUMID).ok()?;
+        let text = if prop.Anonymous.Anonymous.vt.0 == 31 /* VT_LPWSTR */ {
+            let pw = prop.Anonymous.Anonymous.Anonymous.pwszVal;
+            (!pw.0.is_null()).then(|| pw.to_string().ok()).flatten()
+        } else {
+            None
+        };
+        let _ = PropVariantClear(&mut prop);
+        text.filter(|s| !s.trim().is_empty())
+    }
 }
 
 pub fn hwnd(raw: isize) -> HWND {

@@ -671,6 +671,10 @@
                 <span class="badge muted" id="keyGroqBadge">Not set</span>
               </div>
               <div class="row">
+                <div class="row-label"><strong>OpenRouter</strong><span>Windows credentials or environment</span></div>
+                <span class="badge muted" id="keyOpenrouterBadge">Not set</span>
+              </div>
+              <div class="row">
                 <div class="row-label"><strong>Gemini</strong><span>Windows credentials or environment</span></div>
                 <span class="badge muted" id="keyGeminiBadge">Not set</span>
               </div>
@@ -691,6 +695,20 @@
               <div class="row">
                 <label class="row-label" for="fastModelSpec"><strong>Quick answers</strong><span>Leave blank to use the desktop model</span></label>
                 <input class="isle-select" id="fastModelSpec" type="text" autocomplete="off" spellcheck="false" />
+              </div>
+              <div class="row">
+                <label class="row-label" for="fallbackModelSpec"><strong>Fallback model</strong><span>Used automatically on timeout or 429</span></label>
+                <input class="isle-select" id="fallbackModelSpec" type="text" autocomplete="off" spellcheck="false" />
+              </div>
+              <div class="row">
+                <div class="row-label">
+                  <strong>Free-tier only</strong>
+                  <span>Block paid-only routes unless disabled</span>
+                </div>
+                <label class="switch">
+                  <input type="checkbox" id="freeTierOnlyToggle" checked />
+                  <span class="switch-track"></span>
+                </label>
               </div>
               <div class="row">
                 <div class="row-label">
@@ -1077,6 +1095,9 @@
         if (data.api_keys_configured) {
           setBadge('keyNimBadge', !!data.api_keys_configured.nvidia_nim, 'Configured', 'Not set');
           setBadge('keyGroqBadge', !!data.api_keys_configured.groq, 'Configured', 'Not set');
+          if (document.getElementById('keyOpenrouterBadge')) {
+            setBadge('keyOpenrouterBadge', !!data.api_keys_configured.openrouter, 'Configured', 'Not set');
+          }
           setBadge('keyGeminiBadge', !!data.api_keys_configured.gemini, 'Configured', 'Not set');
           setBadge('keyOpenaiBadge', !!data.api_keys_configured.openai, 'Configured', 'Not set');
         }

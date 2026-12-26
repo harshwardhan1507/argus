@@ -6,6 +6,16 @@
 //! via `win::ground` (Win32 DWM bounds + Windows UI Automation).
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UiControlOp {
+    ClickNamed(String),
+    SelectNamed(String),
+    FocusField(String),
+    TypeInField { field: String, text: String },
+    ClickOrdinal { ordinal: usize, kind_hint: String },
+    ReadResult,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActionKind {
     /// Launch an executable/protocol via Windows Shell and verify its window appears.
     Launch,
@@ -29,8 +39,15 @@ pub enum ActionKind {
     BrowserRefresh,
     ScrollUp,
     ScrollDown,
+    ScrollMore,
     EditShortcut(EditCommand),
     Write,
+    /// Drive Windows Calculator buttons via UIA and read back `#CalculatorResults`.
+    CalculatorInput,
+    /// Generic local UIA control interaction (click/select/focus/type/ordinal/read).
+    UiControl(UiControlOp),
+    /// Select or launch a specific Google Chrome profile cleanly without AI/email leaks.
+    SelectChromeProfile,
     /// Close the currently focused user window.
     CloseActive,
     SetVolume(u8),
@@ -78,7 +95,11 @@ pub struct FastAction {
 }
 
 fn strip_prefix_polite(input: &str) -> String {
-    let mut s = input.trim().to_string();
+    let normalized = input
+        .replace('\u{2581}', " ")
+        .replace(['\u{2018}', '\u{2019}'], "'")
+        .replace(['\u{201C}', '\u{201D}'], "\"");
+    let mut s = normalized.split_whitespace().collect::<Vec<_>>().join(" ");
     loop {
         let lower = s.to_lowercase();
         let matched = [
@@ -98,6 +119,10 @@ fn strip_prefix_polite(input: &str) -> String {
             "ok",
             "hey",
             "now",
+            "um",
+            "uh",
+            "so",
+            "well",
             "please",
             "can you",
             "could you",
@@ -110,7 +135,8 @@ fn strip_prefix_polite(input: &str) -> String {
         let Some(p) = matched else { break };
         s = s[p.len()..].trim_start_matches([' ', ',', '.']).to_string();
     }
-    s.trim_end_matches(['.', '!', '?']).trim().to_string()
+    s.trim_matches(|c: char| matches!(c, ' ' | ',' | '.' | '!' | '?' | ';' | ':'))
+        .to_string()
 }
 
 /// Evaluate a bounded, explicit decimal arithmetic expression entirely locally.
@@ -132,28 +158,7 @@ pub fn arithmetic_reply(input: &str, spoken: bool) -> Option<String> {
 
 /// The outer option distinguishes non-math from a valid, undefined result.
 fn arithmetic(input: &str, spoken: bool) -> Option<Option<String>> {
-    let clean = strip_prefix_polite(input).to_ascii_lowercase().replace('’', "'");
-    let clean = clean.trim_start_matches(['.', ',', ' ']);
-    let expression = clean
-        .strip_prefix("what is ")
-        .or_else(|| clean.strip_prefix("what's "))
-        .or_else(|| clean.strip_prefix("whats "))
-        .or_else(|| clean.strip_prefix("calculate "))
-        .or_else(|| clean.strip_prefix("compute "))
-        .unwrap_or(clean);
-    if expression.len() > 128 {
-        return None;
-    }
-    let expression = expression
-        .replace(" plus ", "+")
-        .replace(" minus ", "-")
-        .replace(" times ", "*")
-        .replace(" x ", "*")
-        .replace(" multiplied by ", "*")
-        .replace(" divided by ", "/")
-        .replace('×', "*")
-        .replace('÷', "/");
-    let expression = normalize_number_words(&expression, spoken);
+    let (expression, _) = parse_arithmetic_tokens(input, spoken)?;
     let mut parser = Arithmetic {
         rest: expression.as_str(),
         operation: false,
@@ -171,6 +176,93 @@ fn arithmetic(input: &str, spoken: bool) -> Option<Option<String>> {
     rounded
         .is_finite()
         .then(|| Some(format!("{}", if rounded == 0.0 { 0.0 } else { rounded })))
+}
+
+fn parse_arithmetic_tokens(input: &str, spoken: bool) -> Option<(String, bool)> {
+    let mut clean = strip_prefix_polite(input).to_ascii_lowercase().replace('’', "'");
+    clean = clean.trim_start_matches(['.', ',', ' ']).to_string();
+    let mut explicit_calc = false;
+    if let Some(rest) = clean
+        .strip_prefix("using the actual calculator ")
+        .or_else(|| clean.strip_prefix("using the calculator "))
+        .or_else(|| clean.strip_prefix("using calculator "))
+        .or_else(|| clean.strip_prefix("use calculator to "))
+        .or_else(|| clean.strip_prefix("in calculator "))
+        .or_else(|| clean.strip_prefix("on calculator "))
+    {
+        clean = rest.trim().to_string();
+        explicit_calc = true;
+    }
+    for sfx in [
+        " using the actual calculator ui",
+        " using the calculator ui",
+        " using calculator ui",
+        " on the calculator app",
+        " in the calculator app",
+        " using the actual calculator",
+        " using the calculator",
+        " using calculator",
+        " on the calculator",
+        " in the calculator",
+        " in calculator",
+        " on calculator",
+    ] {
+        if let Some(stem) = clean.strip_suffix(sfx) {
+            clean = stem.trim().to_string();
+            explicit_calc = true;
+            break;
+        }
+    }
+    let expression = clean
+        .strip_prefix("what is ")
+        .or_else(|| clean.strip_prefix("what's "))
+        .or_else(|| clean.strip_prefix("whats "))
+        .or_else(|| clean.strip_prefix("calculate "))
+        .or_else(|| clean.strip_prefix("compute "))
+        .unwrap_or(&clean);
+    if expression.len() > 128 {
+        return None;
+    }
+    let expression = expression
+        .replace(" plus ", " + ")
+        .replace(" minus ", " - ")
+        .replace(" times ", " * ")
+        .replace(" x ", " * ")
+        .replace(" multiplied by ", " * ")
+        .replace(" divided by ", " / ")
+        .replace('×', " * ")
+        .replace('÷', " / ");
+    Some((normalize_number_words(&expression, spoken), explicit_calc))
+}
+
+/// Extract a Calculator-UI button sequence (`"25*8"`) when the utterance
+/// requests an arithmetic operation either explicitly in Calculator or while
+/// Calculator is the active/targeted window.
+pub fn calculator_expression(input: &str, active_exe: Option<&str>) -> Option<String> {
+    let (expression, explicit_calc) = parse_arithmetic_tokens(input, true)?;
+    let on_calc = matches!(active_exe, Some("calculatorapp" | "calc"));
+    if !explicit_calc && !on_calc {
+        return None;
+    }
+    let mut parser = Arithmetic {
+        rest: expression.as_str(),
+        operation: false,
+        division_by_zero: false,
+    };
+    let _ = parser.sum()?;
+    if !parser.operation || parser.division_by_zero || !parser.rest.trim().is_empty() {
+        return None;
+    }
+    let compact: String = expression.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    if compact.is_empty()
+        || compact.len() > 64
+        || !compact
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, '.' | '+' | '-' | '*' | '/'))
+    {
+        return None;
+    }
+    Some(compact)
 }
 
 fn normalize_number_words(input: &str, spoken: bool) -> String {
@@ -196,11 +288,49 @@ fn normalize_number_words(input: &str, spoken: bool) -> String {
         ("eighteen", "18"),
         ("nineteen", "19"),
         ("twenty", "20"),
+        ("thirty", "30"),
+        ("forty", "40"),
+        ("fifty", "50"),
+        ("sixty", "60"),
+        ("seventy", "70"),
+        ("eighty", "80"),
+        ("ninety", "90"),
     ];
+    let tens_val = |w: &str| -> Option<u32> {
+        match w {
+            "twenty" => Some(20),
+            "thirty" => Some(30),
+            "forty" => Some(40),
+            "fifty" => Some(50),
+            "sixty" => Some(60),
+            "seventy" => Some(70),
+            "eighty" => Some(80),
+            "ninety" => Some(90),
+            _ => None,
+        }
+    };
+    let unit_val = |w: &str| -> Option<u32> {
+        match w {
+            "one" => Some(1),
+            "two" => Some(2),
+            "three" => Some(3),
+            "four" => Some(4),
+            "five" => Some(5),
+            "six" => Some(6),
+            "seven" => Some(7),
+            "eight" => Some(8),
+            "nine" => Some(9),
+            _ => None,
+        }
+    };
+    let parts: Vec<&str> = input.split_inclusive(|c: char| !c.is_ascii_alphabetic()).collect();
     let mut out = String::with_capacity(input.len());
-    for part in input.split_inclusive(|c: char| !c.is_ascii_alphabetic()) {
+    let mut i = 0;
+    while i < parts.len() {
+        let part = parts[i];
         let alpha_end = part.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(part.len());
-        let word = match &part[..alpha_end] {
+        let raw_word = &part[..alpha_end];
+        let word = match raw_word {
             "too" | "to" if spoken => "two",
             "won" if spoken => "one",
             "for" if spoken => "four",
@@ -208,12 +338,32 @@ fn normalize_number_words(input: &str, spoken: bool) -> String {
             other => other,
         };
         let sep = &part[alpha_end..];
+        if let Some(t) = tens_val(word)
+            && matches!(sep, " " | "-")
+            && let Some(next_part) = parts.get(i + 1)
+        {
+            let na = next_part.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(next_part.len());
+            let nw = match &next_part[..na] {
+                "too" | "to" if spoken => "two",
+                "won" if spoken => "one",
+                "for" if spoken => "four",
+                "ate" if spoken => "eight",
+                other => other,
+            };
+            if let Some(u) = unit_val(nw) {
+                out.push_str(&(t + u).to_string());
+                out.push_str(&next_part[na..]);
+                i += 2;
+                continue;
+            }
+        }
         if let Some((_, digit)) = words.iter().find(|(w, _)| *w == word) {
             out.push_str(digit);
         } else {
             out.push_str(word);
         }
         out.push_str(sep);
+        i += 1;
     }
     out
 }
@@ -427,6 +577,116 @@ pub fn spoken_digits(text: &str) -> Option<FastAction> {
 
 /// Match a deterministic local command. Ambiguous requests use the planner.
 pub fn match_fast(text: &str) -> Option<FastAction> {
+    match_fast_with_app(text, None)
+}
+
+/// Match a deterministic local command with active-application context so
+/// Notepad dictation homophones and Calculator UI interactions stay scoped.
+pub fn match_fast_with_app(text: &str, active_exe: Option<&str>) -> Option<FastAction> {
+    match_fast_with_context(text, active_exe, None)
+}
+
+/// Match a deterministic local command with both active executable and
+/// active browser site context (e.g. `"youtube"`).
+pub fn match_fast_with_context(text: &str, active_exe: Option<&str>, active_site: Option<&str>) -> Option<FastAction> {
+    if let Some(expr) = calculator_expression(text, active_exe) {
+        return Some(FastAction {
+            label: "Calculating in Calculator…".into(),
+            subject: "Calculator".into(),
+            kind: ActionKind::CalculatorInput,
+            target: expr,
+            verify_exes: vec!["calculatorapp", "calc"],
+            verify_titles: vec!["calculator"],
+        });
+    }
+    match_fast_core_with_site(text, active_site)
+        .or_else(|| rewrite_right_as_write(text, active_exe).and_then(|s| match_fast_core_with_site(&s, active_site)))
+}
+
+/// Return true when a partial streaming transcript already forms a complete,
+/// closed local command that should not wait for a long tail silence.
+pub fn is_fast_complete_partial(text: &str) -> bool {
+    let clean = strip_prefix_polite(text);
+    let lower = clean.to_ascii_lowercase();
+    if lower.is_empty() || lower.ends_with(" and") || lower.ends_with(" or") || lower.ends_with(" then") {
+        return false;
+    }
+    if lower.starts_with("open ") || lower.starts_with("launch ") || lower.starts_with("start ") {
+        return false;
+    }
+    let Some(action) = match_fast(&clean) else {
+        return false;
+    };
+    matches!(
+        action.kind,
+        ActionKind::MinimizeActive
+            | ActionKind::MaximizeActive
+            | ActionKind::RestoreActive
+            | ActionKind::NewTab
+            | ActionKind::CloseTab
+            | ActionKind::NextTab
+            | ActionKind::PrevTab
+            | ActionKind::RestoreTab
+            | ActionKind::BrowserBack
+            | ActionKind::BrowserForward
+            | ActionKind::BrowserRefresh
+            | ActionKind::ScrollUp
+            | ActionKind::ScrollDown
+            | ActionKind::ScrollMore
+            | ActionKind::EditShortcut(_)
+            | ActionKind::CloseActive
+            | ActionKind::SetVolume(_)
+            | ActionKind::AdjustVolume(_)
+            | ActionKind::Mute(_)
+            | ActionKind::Media(_)
+            | ActionKind::Screenshot
+            | ActionKind::SwitchWindow
+    )
+}
+
+fn rewrite_right_as_write(text: &str, active_exe: Option<&str>) -> Option<String> {
+    if text.chars().any(char::is_control) {
+        return None;
+    }
+    let clean = strip_prefix_polite(text);
+    let lower = clean.to_ascii_lowercase();
+    if !lower.starts_with("right ") || lower.len() > 600 {
+        return None;
+    }
+    let raw_rest = clean.get(6..)?.trim();
+    if raw_rest.is_empty() {
+        return None;
+    }
+    let rest_lower = raw_rest.trim_end_matches(['.', '!', '?', ',']).to_ascii_lowercase();
+    let explicit_notepad = [
+        " in notepad",
+        " on notepad",
+        " into notepad",
+        " into the notepad",
+        " inside notepad",
+        " inside the notepad",
+    ]
+    .iter()
+    .any(|sfx| rest_lower.ends_with(sfx));
+    if !explicit_notepad && active_exe != Some("notepad") {
+        return None;
+    }
+    let first_word = rest_lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .next()
+        .unwrap_or("");
+    let blocked_heads = [
+        "click", "now", "here", "there", "side", "arrow", "turn", "back", "shift", "ctrl", "control",
+        "alt", "win", "align", "margin", "tab", "window", "scroll", "up", "down", "left", "right",
+        "corner", "edge",
+    ];
+    if !explicit_notepad && blocked_heads.contains(&first_word) {
+        return None;
+    }
+    Some(format!("write {raw_rest}"))
+}
+
+fn match_fast_core_with_site(text: &str, active_site: Option<&str>) -> Option<FastAction> {
     let clean = strip_prefix_polite(text);
     let lower = clean.to_ascii_lowercase();
     if lower.is_empty() || listening_command(&clean).is_some() {
@@ -450,8 +710,11 @@ pub fn match_fast(text: &str) -> Option<FastAction> {
             .any(|p| lower.starts_with(p))
     {
         let literal = text.trim();
-        let start = literal.find(&clean)? + prefix.len();
-        let raw_rest = literal.get(start..)?.trim();
+        let raw_rest = literal
+            .find(&clean)
+            .and_then(|idx| literal.get(idx + prefix.len()..))
+            .or_else(|| clean.get(prefix.len()..))?
+            .trim();
         let rest_lower = raw_rest.trim_end_matches(['.', '!', '?']).to_ascii_lowercase();
         // Allow explicit "in notepad" / "on notepad" / "into the notepad" suffixes (e.g. "write 1 2 3 4 5 6 in notepad").
         let stripped = [
@@ -541,6 +804,14 @@ pub fn match_fast(text: &str) -> Option<FastAction> {
         }
         "scroll up" | "page up" => {
             return Some(local("Scrolling up…", ActionKind::ScrollUp));
+        }
+        "a little more"
+        | "scroll a little more"
+        | "scroll more"
+        | "a bit more"
+        | "scroll a bit more"
+        | "keep scrolling" => {
+            return Some(local("Scrolling more…", ActionKind::ScrollMore));
         }
         "select all" | "select everything" => {
             return Some(local(
@@ -689,13 +960,24 @@ pub fn match_fast(text: &str) -> Option<FastAction> {
 
     if let Some(target) = lower
         .strip_prefix("close the ")
+        .or_else(|| lower.strip_prefix("close this "))
+        .or_else(|| lower.strip_prefix("close that "))
+        .or_else(|| lower.strip_prefix("close my "))
         .or_else(|| lower.strip_prefix("close "))
+        .or_else(|| lower.strip_prefix("quit the "))
+        .or_else(|| lower.strip_prefix("quit "))
+        .or_else(|| lower.strip_prefix("exit the "))
+        .or_else(|| lower.strip_prefix("exit "))
+        .or_else(|| lower.strip_prefix("shut down "))
     {
         let mut target = target.trim();
-        for suffix in [" please", " for me"] {
-            if target.ends_with(suffix) {
-                target = target[..target.len() - suffix.len()].trim_end_matches([',', ' ']);
-            }
+        loop {
+            let trimmed = [" please", " for me", " app", " application", " window"]
+                .iter()
+                .find_map(|suffix| target.strip_suffix(suffix))
+                .map(|s| s.trim_end_matches([',', ' ']));
+            let Some(next) = trimmed else { break };
+            target = next;
         }
         let mut action = match target {
             "browser" => {
@@ -723,6 +1005,49 @@ pub fn match_fast(text: &str) -> Option<FastAction> {
         return Some(action);
     }
 
+    if let Some(app_name) = lower
+        .strip_prefix("return to ")
+        .or_else(|| lower.strip_prefix("switch back to "))
+        .or_else(|| lower.strip_prefix("go back to "))
+        .or_else(|| lower.strip_prefix("back to "))
+        .or_else(|| lower.strip_prefix("switch to "))
+        .or_else(|| lower.strip_prefix("focus on "))
+        .or_else(|| lower.strip_prefix("focus "))
+    {
+        let mut app_name = app_name.trim().trim_start_matches("the ").trim();
+        if matches!(
+            app_name,
+            "previous application" | "previous app" | "previous window" | "last application" | "last app"
+        ) {
+            return Some(local("Switching to previous application…", ActionKind::SwitchWindow));
+        }
+        loop {
+            let trimmed = [" please", " for me", " app", " application", " window"]
+                .iter()
+                .find_map(|suffix| app_name.strip_suffix(suffix))
+                .map(|s| s.trim_end_matches([',', ' ']));
+            let Some(next) = trimmed else { break };
+            app_name = next;
+        }
+        if matches!(
+            app_name,
+            "previous application" | "previous app" | "previous window" | "last application" | "last app"
+        ) {
+            return Some(local("Switching to previous application…", ActionKind::SwitchWindow));
+        }
+        if let Some(found) = known_open(app_name).filter(|a| a.kind == ActionKind::Launch && !a.verify_exes.is_empty())
+        {
+            return Some(FastAction {
+                label: format!("Switching to {}…", found.subject),
+                subject: found.subject,
+                kind: ActionKind::SwitchWindow,
+                target: String::new(),
+                verify_exes: found.verify_exes,
+                verify_titles: found.verify_titles,
+            });
+        }
+    }
+
     let system = match lower.as_str() {
         "volume up" | "increase volume" | "turn up the volume" | "turn the volume up" | "turn volume up"
         | "raise volume" | "raise the volume" | "louder" | "volume higher" => {
@@ -737,16 +1062,23 @@ pub fn match_fast(text: &str) -> Option<FastAction> {
         | "lower the volume"
         | "quieter"
         | "volume lower" => Some(("Decreasing volume", ActionKind::AdjustVolume(-5))),
-        "play" | "play media" | "resume" | "resume media" | "resume music" | "resume playback" => {
+        "play" | "play the video" | "play video" | "play media" | "resume" | "resume media" | "resume music"
+        | "resume playback" => {
             Some(("Playing media", ActionKind::Media(MediaCommand::Play)))
         }
-        "pause" | "pause media" | "pause music" | "pause playback" => {
+        "pause" | "pause the video" | "pause video" | "pause media" | "pause music" | "pause playback" => {
             Some(("Pausing media", ActionKind::Media(MediaCommand::Pause)))
         }
         "take a screenshot" | "take screenshot" | "screenshot" | "capture screenshot" | "capture screen" => {
             Some(("Taking screenshot", ActionKind::Screenshot))
         }
-        "switch window" | "switch windows" | "previous window" | "next window" | "alt tab" => {
+        "switch window"
+        | "switch windows"
+        | "previous window"
+        | "next window"
+        | "alt tab"
+        | "previous application"
+        | "last app" => {
             Some(("Switching windows", ActionKind::SwitchWindow))
         }
         "mute" | "mute volume" | "mute the volume" | "mute system volume" | "mute audio" | "mute the audio"
@@ -885,6 +1217,12 @@ pub fn match_fast(text: &str) -> Option<FastAction> {
             });
         }
     }
+    if let Some(action) = parse_chrome_profile_command(&clean, &lower) {
+        return Some(action);
+    }
+    if let Some(action) = parse_ui_control(&clean, &lower) {
+        return Some(action);
+    }
     let web_query = lower
         .strip_prefix("search google for ")
         .or_else(|| lower.strip_prefix("search in google for "))
@@ -907,6 +1245,18 @@ pub fn match_fast(text: &str) -> Option<FastAction> {
     if let Some(q) = web_query
         && !q.is_empty()
     {
+        if active_site == Some("youtube")
+            && !lower.contains("google")
+            && !lower.contains("the web")
+        {
+            return Some(local(
+                &format!("Searching YouTube for {q}…"),
+                ActionKind::UiControl(UiControlOp::TypeInField {
+                    field: "search".into(),
+                    text: q.into(),
+                }),
+            ));
+        }
         return Some(FastAction {
             label: format!("Searching: {q}"),
             subject: "Browser".into(),
@@ -934,9 +1284,23 @@ pub fn match_fast(text: &str) -> Option<FastAction> {
     }
 
     // App / Website launch: English prefixes ("open <x>") or Hinglish suffixes ("<x> kholo / open karo / chalao").
-    let name = if let Some(prefix) = ["open the ", "open ", "launch the ", "launch ", "start the ", "start "]
-        .into_iter()
-        .find(|prefix| lower.starts_with(prefix))
+    let name = if let Some(prefix) = [
+        "open the app ",
+        "open app ",
+        "open the ",
+        "open a ",
+        "open, ",
+        "open ",
+        "launch the app ",
+        "launch the ",
+        "launch a ",
+        "launch, ",
+        "launch ",
+        "start the ",
+        "start ",
+    ]
+    .into_iter()
+    .find(|prefix| lower.starts_with(prefix))
     {
         &clean[prefix.len()..]
     } else {
@@ -946,7 +1310,7 @@ pub fn match_fast(text: &str) -> Option<FastAction> {
         &clean[..clean.len() - suffix.len()]
     };
     let mut name = name.trim();
-    for suffix in [" please", " for me"] {
+    for suffix in [" please", " for me", " app", " application"] {
         if name.to_ascii_lowercase().ends_with(suffix) {
             name = name[..name.len() - suffix.len()].trim_end_matches([',', ' ']);
         }
@@ -969,6 +1333,281 @@ pub fn match_fast(text: &str) -> Option<FastAction> {
         verify_exes: vec![],
         verify_titles: vec![],
     })
+}
+
+fn parse_chrome_profile_command(clean: &str, lower: &str) -> Option<FastAction> {
+    let profile = [
+        "select the chrome profile ",
+        "select chrome profile ",
+        "select the profile ",
+        "select profile ",
+        "open chrome with profile ",
+        "open chrome profile ",
+        "open the chrome profile ",
+        "open profile ",
+        "open the profile ",
+        "use chrome profile ",
+        "use the chrome profile ",
+        "use profile ",
+        "switch to chrome profile ",
+        "switch to profile ",
+        "choose chrome profile ",
+        "choose profile ",
+        "pick chrome profile ",
+        "pick profile ",
+        "open chrome as ",
+    ]
+    .into_iter()
+    .find_map(|p| {
+        lower.starts_with(p).then(|| clean[p.len()..].trim())
+    })
+    .or_else(|| {
+        if let Some(body_low) = lower.strip_suffix(" profile") {
+            for verb in ["select the ", "select ", "open the ", "open ", "use the ", "use "] {
+                if let Some(rest_low) = body_low.strip_prefix(verb) {
+                    let start = verb.len();
+                    let end = clean.len() - " profile".len();
+                    if end > start && !rest_low.trim().is_empty() {
+                        let name = clean[start..end].trim();
+                        return Some(
+                            name.strip_prefix("chrome ")
+                                .or_else(|| name.strip_prefix("Chrome "))
+                                .unwrap_or(name)
+                                .trim(),
+                        );
+                    }
+                }
+            }
+        }
+        None
+    })?;
+    let profile = profile
+        .trim_end_matches(['.', '!', '?'])
+        .trim()
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(profile.trim_end_matches(['.', '!', '?']).trim());
+    if profile.is_empty() || profile.len() > 64 {
+        return None;
+    }
+    Some(FastAction {
+        label: format!("Selecting Chrome profile {profile}…"),
+        subject: "Chrome".into(),
+        kind: ActionKind::SelectChromeProfile,
+        target: profile.into(),
+        verify_exes: vec!["chrome"],
+        verify_titles: Vec::new(),
+    })
+}
+
+fn parse_ordinal_word(word: &str) -> Option<usize> {
+    match word {
+        "first" | "1st" | "1" => Some(1),
+        "second" | "2nd" | "2" => Some(2),
+        "third" | "3rd" | "3" => Some(3),
+        "fourth" | "4th" | "4" => Some(4),
+        "fifth" | "5th" | "5" => Some(5),
+        "sixth" | "6th" | "6" => Some(6),
+        "seventh" | "7th" | "7" => Some(7),
+        "eighth" | "8th" | "8" => Some(8),
+        "ninth" | "9th" | "9" => Some(9),
+        "tenth" | "10th" | "10" => Some(10),
+        _ => None,
+    }
+}
+
+fn parse_ui_control(clean: &str, lower: &str) -> Option<FastAction> {
+    if matches!(
+        lower,
+        "read result"
+            | "read the result"
+            | "read display"
+            | "read the display"
+            | "what does it say"
+            | "what is the result"
+            | "what is displayed"
+            | "what does the result say"
+    ) {
+        return Some(local("Reading visible result…", ActionKind::UiControl(UiControlOp::ReadResult)));
+    }
+
+    if matches!(
+        lower,
+        "select a video result"
+            | "select video result"
+            | "select the video result"
+            | "click a video result"
+            | "click video result"
+            | "click the video result"
+            | "open a video result"
+            | "open video result"
+            | "open the video result"
+            | "play a video result"
+            | "play video result"
+            | "play the video result"
+            | "select a video"
+            | "click a video"
+            | "open a video"
+    ) {
+        return Some(local(
+            "Selecting video result #1…",
+            ActionKind::UiControl(UiControlOp::ClickOrdinal {
+                ordinal: 1,
+                kind_hint: "video".into(),
+            }),
+        ));
+    }
+
+    // Ordinal selection: "click the second result", "select first video", "open the 1st link".
+    for verb in ["click ", "press ", "select ", "choose ", "pick ", "open ", "play "] {
+        if let Some(rest) = lower.strip_prefix(verb) {
+            let mut rest = rest.trim().trim_start_matches("on ").trim_start_matches("the ").trim();
+            for suffix in [" please", " for me"] {
+                rest = rest.strip_suffix(suffix).unwrap_or(rest).trim();
+            }
+            let mut parts = rest.split_whitespace();
+            if let Some(ord_word) = parts.next()
+                && let Some(ordinal) = parse_ordinal_word(ord_word)
+            {
+                let kind_word = parts.next().unwrap_or("");
+                let trailing_ok = match parts.next() {
+                    None => true,
+                    Some("result" | "results") if matches!(kind_word, "video" | "videos" | "search") => {
+                        parts.next().is_none()
+                    }
+                    _ => false,
+                };
+                if trailing_ok && matches!(
+                    kind_word,
+                    "result"
+                        | "results"
+                        | "video"
+                        | "videos"
+                        | "link"
+                        | "links"
+                        | "item"
+                        | "items"
+                        | "option"
+                        | "options"
+                        | "button"
+                        | "buttons"
+                        | "tab"
+                        | "tabs"
+                        | "card"
+                        | "profile"
+                ) {
+                    let kind_hint = match kind_word {
+                        "results" => "result",
+                        "videos" => "video",
+                        "links" => "link",
+                        "items" => "item",
+                        "options" => "option",
+                        "buttons" => "button",
+                        "tabs" => "tab",
+                        other => other,
+                    };
+                    return Some(local(
+                        &format!("Selecting {kind_hint} #{ordinal}…"),
+                        ActionKind::UiControl(UiControlOp::ClickOrdinal {
+                            ordinal,
+                            kind_hint: kind_hint.into(),
+                        }),
+                    ));
+                }
+            }
+        }
+    }
+
+    // Type/search into a specific named field: "search for X in the search bar", "type X into Y".
+    for prefix in ["search for ", "search ", "type ", "write ", "enter "] {
+        if lower.starts_with(prefix) && clean.len() > prefix.len() {
+            let body = &clean[prefix.len()..];
+            let body_low = &lower[prefix.len()..];
+            for marker in [
+                " within the ",
+                " within ",
+                " inside the ",
+                " inside ",
+                " into the ",
+                " into ",
+                " in the ",
+                " in ",
+                " using the ",
+                " using ",
+                " on the ",
+                " on ",
+            ] {
+                if let Some(pos) = body_low.rfind(marker) {
+                    let text = body[..pos].trim();
+                    let field = body_low[pos + marker.len()..].trim();
+                    if !text.is_empty()
+                        && !field.is_empty()
+                        && !matches!(field, "notepad" | "youtube" | "google")
+                        && (field.contains("field")
+                            || field.contains("box")
+                            || field.contains("bar")
+                            || field.contains("input")
+                            || field.contains("search"))
+                    {
+                        return Some(local(
+                            &format!("Typing in {field}…"),
+                            ActionKind::UiControl(UiControlOp::TypeInField {
+                                field: field.into(),
+                                text: text.into(),
+                            }),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // Focus field: "focus <field>"
+    if let Some(rest) = lower
+        .strip_prefix("focus on the ")
+        .or_else(|| lower.strip_prefix("focus on "))
+        .or_else(|| lower.strip_prefix("focus the "))
+        .or_else(|| lower.strip_prefix("focus "))
+    {
+        let field = rest.trim();
+        if !field.is_empty() && field.len() <= 80 {
+            return Some(local(
+                &format!("Focusing {field}…"),
+                ActionKind::UiControl(UiControlOp::FocusField(clean[clean.len() - rest.len()..].trim().into())),
+            ));
+        }
+    }
+
+    // Named selection / click: "select <name>", "click <name>".
+    for (prefix, is_select) in [
+        ("select the ", true),
+        ("select ", true),
+        ("choose the ", true),
+        ("choose ", true),
+        ("pick the ", true),
+        ("pick ", true),
+        ("click on the ", false),
+        ("click on ", false),
+        ("click the ", false),
+        ("click ", false),
+        ("press the ", false),
+        ("press ", false),
+        ("tap the ", false),
+        ("tap ", false),
+    ] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            let name = clean[clean.len() - rest.len()..].trim();
+            if !name.is_empty() && name.len() <= 80 {
+                let op = if is_select {
+                    UiControlOp::SelectNamed(name.into())
+                } else {
+                    UiControlOp::ClickNamed(name.into())
+                };
+                return Some(local(&format!("Targeting {name}…"), ActionKind::UiControl(op)));
+            }
+        }
+    }
+    None
 }
 
 fn known_open(name: &str) -> Option<FastAction> {
@@ -1702,5 +2341,176 @@ mod tests {
         assert_eq!(listening_command("stop speaking"), Some(Silence));
         assert_eq!(listening_command("stop"), Some(Stop));
         assert_eq!(listening_command("open chrome"), None);
+    }
+
+    #[test]
+    fn normalizes_stt_whitespace_and_sentencepiece_artifacts() {
+        use ActionKind::*;
+        assert_eq!(match_fast("\u{2581}Open   Notepad.").unwrap().kind, Launch);
+        assert_eq!(match_fast("Open  Calculator!").unwrap().target, "calc");
+        assert_eq!(match_fast("Open, Chrome.").unwrap().target, "chrome");
+        assert_eq!(match_fast("Write  Hello World.").unwrap().target, "Hello World");
+        assert_eq!(
+            match_fast("Search YouTube for React tutorials.").unwrap().target,
+            "https://www.youtube.com/results?search_query=React+tutorials"
+        );
+    }
+
+    #[test]
+    fn notepad_right_homophone_is_scoped_and_safe() {
+        use ActionKind::*;
+        // Unscoped bare "right ..." still does not trigger typing or break existing guards.
+        assert!(match_fast("right one two three").is_none());
+        assert!(match_fast("Right hello world").is_none());
+        // Explicit Notepad target works without active window context.
+        assert_eq!(
+            match_fast("Right hello world in notepad").unwrap().target,
+            "hello world"
+        );
+        // Active Notepad context maps speech homophone "Right <literal>" -> Write.
+        let action = match_fast_with_app("Right Hello World", Some("notepad")).unwrap();
+        assert_eq!(action.kind, Write);
+        assert_eq!(action.target, "Hello World");
+        // Directional/mouse phrases are never misrouted as dictation even inside Notepad.
+        assert!(match_fast_with_app("Right click", Some("notepad")).is_none());
+        assert!(match_fast_with_app("Right arrow", Some("notepad")).is_none());
+        assert!(match_fast_with_app("Right Hello World", Some("chrome")).is_none());
+    }
+
+    #[test]
+    fn fast_complete_partial_only_triggers_on_closed_commands() {
+        assert!(is_fast_complete_partial("scroll down"));
+        assert!(is_fast_complete_partial("Close tab"));
+        assert!(is_fast_complete_partial("next tab"));
+        assert!(is_fast_complete_partial("copy"));
+        assert!(!is_fast_complete_partial("Write Hello"));
+        assert!(!is_fast_complete_partial("Open Notepad"));
+        assert!(!is_fast_complete_partial("Search YouTube"));
+        assert!(!is_fast_complete_partial("Search YouTube for React tutorials"));
+        assert!(!is_fast_complete_partial("close tab and"));
+    }
+
+    #[test]
+    fn stage2_close_normalization_switch_and_calculator_ui_differentiation() {
+        use ActionKind::*;
+        // Close normalization handles app / application / window / please suffixes.
+        for cmd in [
+            "Close Calculator",
+            "Close the Calculator app",
+            "Close Calculator application please",
+            "Close Calculator window",
+            "Quit Calculator",
+            "Exit Calculator app",
+        ] {
+            let a = match_fast(cmd).unwrap_or_else(|| panic!("expected close match for {cmd:?}"));
+            assert_eq!(a.kind, CloseActive, "{cmd}");
+            assert!(a.verify_exes.contains(&"calculatorapp"), "{cmd}");
+        }
+
+        // Contextual app switching.
+        let prev = match_fast("return to the previous application").unwrap();
+        assert_eq!(prev.kind, SwitchWindow);
+        assert!(prev.verify_exes.is_empty());
+
+        let np = match_fast("Return to Notepad").unwrap();
+        assert_eq!(np.kind, SwitchWindow);
+        assert_eq!(np.verify_exes, vec!["notepad"]);
+
+        // Internal arithmetic vs Calculator UI interaction differentiation.
+        assert!(match_fast("Calculate 25 multiplied by 8").is_none());
+        assert_eq!(calculate("Calculate 25 multiplied by 8").as_deref(), Some("200"));
+
+        let calc_active = match_fast_with_app("Calculate 25 multiplied by 8", Some("calculatorapp")).unwrap();
+        assert_eq!(calc_active.kind, CalculatorInput);
+        assert_eq!(calc_active.target, "25*8");
+
+        let calc_explicit = match_fast("Calculate 25 multiplied by 8 using the actual Calculator UI").unwrap();
+        assert_eq!(calc_explicit.kind, CalculatorInput);
+        assert_eq!(calc_explicit.target, "25*8");
+    }
+
+    #[test]
+    fn stage3_generic_uia_control_commands_route_locally() {
+        assert_eq!(
+            match_fast("Click Save").unwrap().kind,
+            ActionKind::UiControl(UiControlOp::ClickNamed("Save".into()))
+        );
+        assert_eq!(
+            match_fast("Select Harsh college").unwrap().kind,
+            ActionKind::UiControl(UiControlOp::SelectNamed("Harsh college".into()))
+        );
+        assert_eq!(
+            match_fast("Focus the search box").unwrap().kind,
+            ActionKind::UiControl(UiControlOp::FocusField("search box".into()))
+        );
+        assert_eq!(
+            match_fast("Search for React tutorials within the visible search field")
+                .unwrap()
+                .kind,
+            ActionKind::UiControl(UiControlOp::TypeInField {
+                field: "visible search field".into(),
+                text: "React tutorials".into()
+            })
+        );
+        assert_eq!(
+            match_fast("Click the second result").unwrap().kind,
+            ActionKind::UiControl(UiControlOp::ClickOrdinal {
+                ordinal: 2,
+                kind_hint: "result".into()
+            })
+        );
+        assert_eq!(
+            match_fast("Read the result").unwrap().kind,
+            ActionKind::UiControl(UiControlOp::ReadResult)
+        );
+    }
+
+    #[test]
+    fn stage4_chrome_profile_and_browser_context_routes() {
+        let p1 = match_fast("Select Chrome profile Harsh college").unwrap();
+        assert_eq!(p1.kind, ActionKind::SelectChromeProfile);
+        assert_eq!(p1.target, "Harsh college");
+
+        let p2 = match_fast("Select profile Harshita").unwrap();
+        assert_eq!(p2.kind, ActionKind::SelectChromeProfile);
+        assert_eq!(p2.target, "Harshita");
+
+        assert_eq!(
+            match_fast("Select a video result").unwrap().kind,
+            ActionKind::UiControl(UiControlOp::ClickOrdinal {
+                ordinal: 1,
+                kind_hint: "video".into()
+            })
+        );
+        assert_eq!(
+            match_fast("Click the second video result").unwrap().kind,
+            ActionKind::UiControl(UiControlOp::ClickOrdinal {
+                ordinal: 2,
+                kind_hint: "video".into()
+            })
+        );
+        assert_eq!(match_fast("a little more").unwrap().kind, ActionKind::ScrollMore);
+        assert_eq!(
+            match_fast("Pause the video").unwrap().kind,
+            ActionKind::Media(MediaCommand::Pause)
+        );
+
+        // Site-aware YouTube search stays in YouTube's search bar rather than Google!
+        assert_eq!(
+            match_fast_with_context("Search for React tutorials", Some("chrome"), Some("youtube"))
+                .unwrap()
+                .kind,
+            ActionKind::UiControl(UiControlOp::TypeInField {
+                field: "search".into(),
+                text: "React tutorials".into()
+            })
+        );
+        // Outside YouTube, generic "Search for React tutorials" still opens Google search.
+        assert_eq!(
+            match_fast_with_context("Search for React tutorials", Some("chrome"), Some("other"))
+                .unwrap()
+                .kind,
+            ActionKind::OpenUrl
+        );
     }
 }

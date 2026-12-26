@@ -70,10 +70,23 @@ def spec_problem(spec: str) -> str | None:
     return None
 
 
+def is_free_tier_spec(spec: str) -> bool:
+    vendor, model = split_spec(spec)
+    if vendor in ("fake", "ollama", "lmstudio", "vllm", "agy", "antigravity", "nvidia", "groq", "gemini", "gemini-live"):
+        return True
+    if vendor == "openrouter":
+        return model.endswith(":free")
+    return False
+
+
 def get_provider(spec: str, config: Config | None = None) -> Provider:
+    import os
+
     config = config or Config()
     if why := spec_problem(spec):
         raise ConfigError(why)
+    if os.environ.get("FREEFALL_FREE_TIER_ONLY", "").strip() == "1" and not is_free_tier_spec(spec):
+        raise ConfigError(f"model {spec!r} is blocked while free-tier-only mode is enabled")
     vendor, model = split_spec(spec)
     mod_name = VENDORS[vendor]
     try:

@@ -16,10 +16,22 @@ pub const BRAIN_URL: &str = "ws://127.0.0.1:8765/v1/session";
 pub const BRAIN_PORT: u16 = 8765;
 /// The default primary / heavy / vision model (NVIDIA NIM).
 pub const DEFAULT_MODEL: &str = "nvidia:nvidia/nemotron-3.5-super-vl-120b-a12b";
-/// The default fast model for short non-vision requests (NVIDIA NIM).
-pub const DEFAULT_FAST_MODEL: &str = "nvidia:nvidia/nemotron-3.5-bolt-e4b";
-/// The default fallback model when NVIDIA NIM fails over (Groq Vision).
-pub const DEFAULT_FALLBACK_MODEL: &str = "groq:qwen/qwen3.8-27b";
+/// The default fast model for low-latency text reasoning (Groq GPT-OSS-20B).
+pub const DEFAULT_FAST_MODEL: &str = "groq:openai/gpt-oss-20b";
+/// Evaluated Groq advanced text reasoning model (GPT-OSS-120B).
+pub const DEFAULT_ADVANCED_TEXT_MODEL: &str = "groq:openai/gpt-oss-120b";
+/// The default cross-provider fallback model (OpenRouter free tier).
+pub const DEFAULT_FALLBACK_MODEL: &str = "openrouter:nvidia/nemotron-3.5-super-vl:free";
+/// Provider API key environment variables in priority lookup order.
+pub const PROVIDER_KEY_ENVS: &[&str] = &[
+    "NVIDIA_API_KEY",
+    "GROQ_API_KEY",
+    "OPENROUTER_API_KEY",
+    "GEMINI_API_KEY",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "DEEPSEEK_API_KEY",
+];
 /// Scripted demo model (no key and no network).
 pub const DEMO_MODEL: &str = "fake:demo";
 /// Confirmation countdown, seconds: generous enough to read and click Allow/Cancel (fails safe at 0).
@@ -218,6 +230,8 @@ pub struct Settings {
     pub model: String,
     pub fast_model: String,
     pub live_model: String,
+    pub fallback_model: String,
+    pub free_tier_only: bool,
     pub mode: Mode,
     pub drive_allowed: bool,
     /// Allow microphone / push-to-talk voice input right from the main UI.
@@ -244,7 +258,8 @@ pub struct Settings {
     pub isle_theme: String,
     pub smoke_opacity: u16,
     /// Fast mode for low-risk non-sensitive local & Q&A actions.
-    /// Never bypasses credential, send, delete, purchase, login, or close confirmations.
+    /// Defaults to `true` for authenticated owner sessions; never bypasses
+    /// credential, payment, signature, destructive, or consequential-send confirmations.
     pub turbo_mode: bool,
     /// Visual customization and animation preset.
     pub visual: VisualConfig,
@@ -256,6 +271,8 @@ impl Default for Settings {
             model: DEFAULT_MODEL.into(),
             fast_model: String::new(),
             live_model: String::new(),
+            fallback_model: String::new(),
+            free_tier_only: true,
             mode: Mode::Background,
             drive_allowed: false,
             voice_enabled: true,
@@ -275,7 +292,7 @@ impl Default for Settings {
             endpoint_ms: 850,
             isle_theme: "glass".into(),
             smoke_opacity: 82,
-            turbo_mode: false,
+            turbo_mode: true,
             visual: VisualConfig::default(),
         }
     }
@@ -284,6 +301,8 @@ impl Default for Settings {
 impl Settings {
     pub fn parse(text: &str) -> Settings {
         let mut s = Settings::default();
+        let mut settings_version: u32 = 0;
+        let mut saw_turbo = false;
         for (k, v) in text
             .trim_start_matches('\u{feff}')
             .lines()
@@ -291,9 +310,14 @@ impl Settings {
         {
             let v = v.trim();
             match k.trim() {
+                "settings_version" => settings_version = v.parse::<u32>().unwrap_or(0),
                 "model" if !v.is_empty() => s.model = v.into(),
                 "fast_model" if crate::router::fast_model_spec(v) => s.fast_model = v.into(),
                 "live_model" if crate::router::gemini_spec(v, "gemini-live") => s.live_model = v.into(),
+                "fallback_model" if v.is_empty() || crate::router::fallback_model_spec(v) => {
+                    s.fallback_model = v.into()
+                }
+                "free_tier_only" => s.free_tier_only = v != "false",
                 "mode" => s.mode = Mode::parse(v).unwrap_or(s.mode),
                 "drive_allowed" => s.drive_allowed = v == "true",
                 "voice_enabled" => s.voice_enabled = v == "true",
@@ -312,7 +336,10 @@ impl Settings {
                 "vad_sensitivity" => s.vad_sensitivity = v.parse::<u32>().unwrap_or(65).min(100),
                 "endpoint_ms" => s.endpoint_ms = v.parse::<u32>().unwrap_or(850).clamp(250, 3000),
                 "isle_theme" if matches!(v, "black" | "glass" | "clear") => s.isle_theme = v.into(),
-                "turbo_mode" => s.turbo_mode = v == "true",
+                "turbo_mode" => {
+                    saw_turbo = true;
+                    s.turbo_mode = v == "true";
+                }
                 "smoke_opacity" => s.smoke_opacity = v.parse::<u16>().unwrap_or(82).clamp(35, 96),
                 "preset" => s.visual.preset = VisualPreset::parse(v),
                 "theme" if matches!(v, "dark" | "light" | "system") => s.visual.theme = v.into(),
@@ -344,6 +371,11 @@ impl Settings {
                 _ => {}
             }
         }
+        // Migrate pre-v2 settings files that persisted the old default `turbo_mode=false`.
+        // Starting at v2, an explicit `turbo_mode=false` is respected as user opt-out.
+        if settings_version < 2 && saw_turbo && !s.turbo_mode {
+            s.turbo_mode = true;
+        }
         if s.mode == Mode::Drive && !s.drive_allowed {
             s.mode = Mode::Background;
         }
@@ -352,10 +384,12 @@ impl Settings {
 
     pub fn format(&self) -> String {
         format!(
-            "model={}\nfast_model={}\nlive_model={}\nmode={}\ndrive_allowed={}\nvoice_enabled={}\ncontrol_enabled={}\nspeak={}\nprivate={}\nstt={}\ninput_device={}\noutput_device={}\nlisten_mode={}\ntts_engine={}\ntts_voice={}\ntts_speed={}\ntts_volume={}\nvad_sensitivity={}\nreduce_rumble={}\nendpoint_ms={}\nisle_theme={}\nsmoke_opacity={}\nturbo_mode={}\npreset={}\ntheme={}\naccent={}\ncursor_scale={:.2}\ncursor_speed={:.2}\nanim_intensity={:.2}\nmotion_trail={}\ntarget_highlight={}\nopacity={:.2}\nsound_effects={}\nreduced_motion={}\n",
+            "settings_version=2\nmodel={}\nfast_model={}\nlive_model={}\nfallback_model={}\nfree_tier_only={}\nmode={}\ndrive_allowed={}\nvoice_enabled={}\ncontrol_enabled={}\nspeak={}\nprivate={}\nstt={}\ninput_device={}\noutput_device={}\nlisten_mode={}\ntts_engine={}\ntts_voice={}\ntts_speed={}\ntts_volume={}\nvad_sensitivity={}\nreduce_rumble={}\nendpoint_ms={}\nisle_theme={}\nsmoke_opacity={}\nturbo_mode={}\npreset={}\ntheme={}\naccent={}\ncursor_scale={:.2}\ncursor_speed={:.2}\nanim_intensity={:.2}\nmotion_trail={}\ntarget_highlight={}\nopacity={:.2}\nsound_effects={}\nreduced_motion={}\n",
             self.model,
             self.fast_model,
             self.live_model,
+            self.fallback_model,
+            self.free_tier_only,
             self.mode.as_str(),
             self.drive_allowed,
             self.voice_enabled,
@@ -583,6 +617,19 @@ pub fn brain_launch(
     None
 }
 
+/// Free-tier-only guard: never route to paid-only providers or non-`:free`
+/// OpenRouter models unless `free_tier_only` is explicitly disabled.
+pub fn is_free_tier_model(spec: &str) -> bool {
+    let Some((vendor, model)) = spec.trim().split_once(':') else {
+        return false;
+    };
+    match vendor {
+        "fake" | "ollama" | "lmstudio" | "vllm" | "agy" | "nvidia" | "groq" | "gemini" | "gemini-live" => true,
+        "openrouter" => model.ends_with(":free"),
+        _ => false,
+    }
+}
+
 /// The environment variable a model's key goes in, as the brain reads it
 /// (`config.py`'s DEFAULT_KEY_ENVS); None for models that need no key.
 pub fn key_env(model: &str) -> Option<&'static str> {
@@ -699,9 +746,16 @@ mod tests {
         );
         assert_eq!(key_env("anthropic:claude-haiku-5-5"), Some("ANTHROPIC_API_KEY"));
         assert_eq!(key_env("nvidia:meta/llama-3.1-8b-instruct"), Some("NVIDIA_API_KEY"));
+        assert_eq!(key_env("groq:openai/gpt-oss-20b"), Some("GROQ_API_KEY"));
         assert_eq!(key_env("fake:demo"), None);
         assert_eq!(key_env("agy:default"), None, "agy CLI needs no key");
         assert_eq!(key_env("ollama:llama4"), None, "local models need no key");
+        assert!(is_free_tier_model("groq:openai/gpt-oss-20b"));
+        assert!(is_free_tier_model("nvidia:nvidia/nemotron-3.5-super-vl-120b-a12b"));
+        assert!(is_free_tier_model("openrouter:nvidia/nemotron-3.5-lightning:free"));
+        assert!(!is_free_tier_model("openrouter:openai/gpt-4o"));
+        assert!(!is_free_tier_model("openai:gpt-4o-mini"));
+        assert!(!is_free_tier_model("anthropic:claude-haiku-4-5"));
     }
 
     #[test]
@@ -710,6 +764,8 @@ mod tests {
             model: "openrouter:google/gemini-3.1-flash-lite".into(),
             fast_model: "gemini:test-fast".into(),
             live_model: "gemini-live:test-live".into(),
+            fallback_model: "openrouter:nvidia/nemotron-3.5-lightning:free".into(),
+            free_tier_only: true,
             mode: Mode::Guide,
             drive_allowed: true,
             voice_enabled: true,
@@ -737,6 +793,10 @@ mod tests {
         assert_eq!(Settings::parse("\u{feff}model=fake:demo\n").model, "fake:demo");
         let sneaky = Settings::parse("mode=drive\ndrive_allowed=false\n");
         assert_eq!(sneaky.mode, Mode::Background, "Drive needs its own consent");
+        // Pre-v2 persisted `turbo_mode=false` migrates to autonomous default.
+        assert!(Settings::parse("turbo_mode=false\n").turbo_mode);
+        // v2 explicit opt-out is preserved.
+        assert!(!Settings::parse("settings_version=2\nturbo_mode=false\n").turbo_mode);
     }
 
     #[test]

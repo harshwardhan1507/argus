@@ -1048,9 +1048,9 @@ class Session:
             case "ax.result":
                 self.resolve(d["query_id"], d)
             case "ax.elements":
-                # Only from a client bound to one target app: its tables hold
-                # that app's elements and nothing else (PROTOCOL.md).
-                if not self.target_app or self.local:
+                # Accept element tables from a bound target-app client or a
+                # Drive client declaring the `ax.elements` capability.
+                if (not self.target_app and "ax.elements" not in self.capabilities) or self.local:
                     raise ValueError("element tables need a client with a target app")
                 self.elements.receive(d)
             case "task.activate" | "task.dismiss" | "task.finish":
@@ -1211,7 +1211,7 @@ class Session:
             gate=WireGate(self, decision),
             printer=lambda _: None,
             pointer=None if guide else self.pointer(),  # the pointer lane clicks: never in Guide
-            elements=self.elements if self.target_app and not self.local else None,
+            elements=self.elements if (self.target_app or "ax.elements" in self.capabilities) and not self.local else None,
             app_notes=AppNotes.in_data_dir(cfg.data_dir) if self.app_notes and getattr(cfg, "data_dir", "") else None,
             telemetry=self.telemetry,
             frames_held=lambda: self.frames_held,
@@ -1948,7 +1948,7 @@ class Session:
                         grounder = None
                 ax = self.ax_query if not voice_only and "ax.query" in self.capabilities else None
                 decider = None if voice_only else get_decider(cfg.decider, cfg)
-                elements = self.elements if not voice_only and self.target_app and not self.local else None
+                elements = self.elements if not voice_only and (self.target_app or "ax.elements" in self.capabilities) and not self.local else None
                 resolver = Resolver(ax, grounder, self.ring.newest, chooser=decider, elements=elements, ring=self.ring)
                 agent = LiveAgent(self, backend, resolver, decider, speak=speak, voice_only=voice_only)
                 await agent.start()

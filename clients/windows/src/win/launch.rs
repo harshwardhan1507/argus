@@ -29,6 +29,13 @@ enum Target {
     Protocol(String, Opened),
 }
 
+pub(crate) fn resolve_app_path(name: &str) -> Result<PathBuf, String> {
+    match resolve_candidate(name, &[], false, &|| false)? {
+        Target::App(path) => Ok(path),
+        _ => Err("open_not_found".into()),
+    }
+}
+
 pub(crate) fn open_local(action: &FastAction, cancelled: impl Fn() -> bool) -> Result<(), String> {
     if let ActionKind::SearchFiles { all_drives } = action.kind {
         if cancelled() {

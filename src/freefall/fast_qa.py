@@ -56,7 +56,36 @@ async def answer(spec: str, question: str, emit: Callable[[dict], None]) -> None
         )
 
 
+async def probe_provider(spec: str) -> dict:
+    """Lightweight connectivity & key readiness check without logging secrets."""
+    import time
+
+    started = time.monotonic()
+    try:
+        provider = get_provider(spec)
+        if isinstance(provider, OpenAICompatibleProvider):
+            provider.concise_voice_answer = True
+        deadline = asyncio.get_running_loop().time() + 10.0
+        parts: list[str] = []
+        source = provider.stream([Message("user", "Reply with OK.")], images=(), tools=(), max_tokens=128)
+        async with aclosing(bounded_stream(source, deadline=deadline, provider=provider)) as stream:
+            async for chunk in stream:
+                parts.append(chunk)
+                break
+        latency_ms = int((time.monotonic() - started) * 1000)
+        return {"ok": bool(parts), "provider": spec.split(":")[0], "model": spec, "latency_ms": latency_ms}
+    except Exception as exc:
+        latency_ms = int((time.monotonic() - started) * 1000)
+        _, status, _ = is_failover_error(exc)
+        msg = str(exc).splitlines()[0][:120]
+        return {"ok": False, "provider": spec.split(":")[0], "model": spec, "status": status, "latency_ms": latency_ms, "error": msg}
+
+
 def main() -> None:
+    if "--probe" in sys.argv[1:]:
+        request = json.loads(sys.stdin.buffer.readline(4096))
+        print(json.dumps(asyncio.run(probe_provider(request["model"]))), flush=True)
+        return
     request = json.loads(sys.stdin.buffer.readline(4096))
     asyncio.run(answer(request["model"], request["question"], lambda e: print(json.dumps(e), flush=True)))
 

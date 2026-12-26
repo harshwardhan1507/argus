@@ -31,8 +31,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, GUITHREADINFO, GWL_STYLE, GetClassNameW, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo,
     GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsChild, IsHungAppWindow, IsWindow,
-    IsWindowVisible, PostMessageW, RealGetWindowClassW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_NULL, WindowFromPoint,
+    IsWindowVisible, PostMessageW, RealGetWindowClassW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_SWAPBUTTON,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_NULL, WindowFromPoint,
 };
 use windows::core::{BOOL, Interface};
 
@@ -340,12 +340,74 @@ struct Readback {
     before: background::FieldSnapshot,
 }
 
-/// True when `el` or any same-process ancestor is a password field, or when
-/// that cannot be determined (fail-closed: secrets are never read).
+/// Refined UIA field protection classification distinguishing verified
+/// editable controls, verified protected fields, uncertain targets, and
+/// non-editable ancestor containers (whose unreadable `IsPassword` property
+/// must not generate false password prompts).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FieldProtection {
+    OrdinaryEditable,
+    Protected,
+    Uncertain,
+    NonEditableContainer,
+}
+
+fn is_editable_control_type(control_type: Option<i32>) -> bool {
+    matches!(
+        control_type,
+        Some(
+            crate::uia::control::EDIT
+                | crate::uia::control::COMBO_BOX
+                | crate::uia::control::DOCUMENT
+        )
+    )
+}
+
+pub(super) fn classify_element_protection(
+    is_target: bool,
+    control_type: Option<i32>,
+    class_name: Option<&str>,
+    is_password: Option<bool>,
+) -> FieldProtection {
+    if is_password == Some(true)
+        || class_name.is_some_and(crate::uia::is_password_class_name)
+    {
+        return FieldProtection::Protected;
+    }
+    if is_password == Some(false) {
+        return if is_target || is_editable_control_type(control_type) {
+            FieldProtection::OrdinaryEditable
+        } else {
+            FieldProtection::NonEditableContainer
+        };
+    }
+    // `is_password` is `None` (unreadable).
+    // Fail closed for the target itself or any editable/unknown ancestor;
+    // do not let an unreadable non-editable container (Window/Pane/Group)
+    // trigger a false password block.
+    if is_target {
+        FieldProtection::Uncertain
+    } else if control_type.is_some() && !is_editable_control_type(control_type) {
+        FieldProtection::NonEditableContainer
+    } else {
+        FieldProtection::Uncertain
+    }
+}
+
+/// True when `el` or any same-process ancestor is a protected password field,
+/// or when protection status of the target itself (or an editable/unknown
+/// ancestor) cannot be determined (fail-closed without false-blocking on
+/// unreadable non-editable UI containers).
 pub(super) fn is_password_or_under(uia: &IUIAutomation, el: &IUIAutomationElement, pid: u32) -> bool {
     // SAFETY: read-only UIA queries on a live element from this thread's client.
     unsafe {
-        if el.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(true) {
+        let ct = el.CurrentControlType().ok().map(|c| c.0);
+        let cls = el.CurrentClassName().ok().map(|s| String::from_utf16_lossy(&s));
+        let pw = el.CurrentIsPassword().ok().map(|b| b.as_bool());
+        if matches!(
+            classify_element_protection(true, ct, cls.as_deref(), pw),
+            FieldProtection::Protected | FieldProtection::Uncertain
+        ) {
             return true;
         }
         let Ok(walker) = uia.RawViewWalker() else {
@@ -362,17 +424,58 @@ pub(super) fn is_password_or_under(uia: &IUIAutomation, el: &IUIAutomationElemen
             if parent_pid as u32 != pid {
                 return false;
             }
-            if parent.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false) {
-                return true;
-            }
-            if let Ok(class) = parent.CurrentClassName()
-                && crate::uia::is_password_class_name(&String::from_utf16_lossy(&class))
-            {
-                return true;
+            let p_ct = parent.CurrentControlType().ok().map(|c| c.0);
+            let p_cls = parent
+                .CurrentClassName()
+                .ok()
+                .map(|s| String::from_utf16_lossy(&s));
+            let p_pw = parent.CurrentIsPassword().ok().map(|b| b.as_bool());
+            match classify_element_protection(false, p_ct, p_cls.as_deref(), p_pw) {
+                FieldProtection::Protected | FieldProtection::Uncertain => return true,
+                FieldProtection::OrdinaryEditable | FieldProtection::NonEditableContainer => {}
             }
             cur = parent;
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod protection_tests {
+    use super::*;
+
+    #[test]
+    fn distinguishes_editable_protected_uncertain_and_containers() {
+        let edit = Some(crate::uia::control::EDIT);
+        let pane = Some(50033); // UIA_PaneControlTypeId (non-editable container)
+        assert_eq!(
+            classify_element_protection(true, edit, Some("RichEditD2DPT"), Some(false)),
+            FieldProtection::OrdinaryEditable
+        );
+        assert_eq!(
+            classify_element_protection(true, edit, Some("PasswordBox"), Some(false)),
+            FieldProtection::Protected
+        );
+        assert_eq!(
+            classify_element_protection(true, edit, Some("Edit"), Some(true)),
+            FieldProtection::Protected
+        );
+        assert_eq!(
+            classify_element_protection(true, edit, Some("Edit"), None),
+            FieldProtection::Uncertain
+        );
+        assert_eq!(
+            classify_element_protection(false, pane, Some("ApplicationFrameTitleBarWindow"), None),
+            FieldProtection::NonEditableContainer
+        );
+        assert_eq!(
+            classify_element_protection(false, edit, Some("Edit"), None),
+            FieldProtection::Uncertain
+        );
+        assert_eq!(
+            classify_element_protection(false, None, None, None),
+            FieldProtection::Uncertain
+        );
     }
 }
 
@@ -745,6 +848,25 @@ impl WinInput {
             &|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0,
             &keys::held_vks(&self.held),
         )?;
+        // UIPI integrity check (ported from Opensky windows-rights.test.js):
+        // fail cleanly if the active window or pointer target runs at higher integrity.
+        let fg_pid = probe::pid_of(unsafe { GetForegroundWindow() });
+        if probe::is_higher_integrity(fg_pid) {
+            return Err("Windows blocked input to this elevated window.".into());
+        }
+        for e in events {
+            if let PlannedEvent::MouseMove { x, y } = e {
+                let h = unsafe {
+                    WindowFromPoint(POINT {
+                        x: x.floor() as i32,
+                        y: y.floor() as i32,
+                    })
+                };
+                if probe::is_higher_integrity(probe::pid_of(h)) {
+                    return Err("Windows blocked input to this elevated window.".into());
+                }
+            }
+        }
         if let Some(target) = target {
             // Private mode: the pointer and the keys stay on the bound app,
             // as in background mode. Checked before anything is sent.
@@ -791,12 +913,23 @@ impl WinInput {
         let mut watch = keys::TypingWatch::new(&user_input, &modifiers, &front, &on_target);
         let cancel = self.cancel.as_deref();
         check_cancel(cancel)?;
+        let mut swap_send = |records: &[Record]| {
+            if unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0
+                && records.iter().any(|r| matches!(r, Record::Mouse { .. }))
+            {
+                let mut remapped = records.to_vec();
+                keys::apply_mouse_swap(&mut remapped, true);
+                send(&remapped)
+            } else {
+                send(records)
+            }
+        };
         let driven = keys::drive(
             events,
             screen,
             &layout_fn(layout),
             &mut self.held,
-            &mut send,
+            &mut swap_send,
             &mut |ms| std::thread::sleep(Duration::from_millis(ms)),
             &mut |ms, held| {
                 check_cancel(cancel)?;

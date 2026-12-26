@@ -74,6 +74,7 @@ load_api!(AsrApi {
     result: (*const OnlineRecognizer, *const OnlineStream) -> *const c_char = "SherpaOnnxGetOnlineStreamResultAsJson",
     drop_result: (*const c_char) = "SherpaOnnxDestroyOnlineStreamResultJson",
     finish: (*const OnlineStream) = "SherpaOnnxOnlineStreamInputFinished",
+    set_option: (*const OnlineStream, *const c_char, *const c_char) = "SherpaOnnxOnlineStreamSetOption",
 });
 
 load_api!(TtsApi {
@@ -125,12 +126,16 @@ fn model_file(root: &Path, name: &str) -> Result<CString, String> {
 pub(super) struct Recognizer {
     api: AsrApi,
     model: NonNull<OnlineRecognizer>,
+    is_nemotron: bool,
 }
 
 impl Recognizer {
     pub(super) fn load(root: &Path, provider: &str) -> Result<Self, String> {
-        let dir = if provider == NEMOTRON { "nemotron" } else { "zipformer" };
-        Self::load_model(root, &root.join(dir))
+        let is_nemotron = provider == NEMOTRON;
+        let dir = if is_nemotron { "nemotron" } else { "zipformer" };
+        let mut rec = Self::load_model(root, &root.join(dir))?;
+        rec.is_nemotron = is_nemotron;
+        Ok(rec)
     }
 
     fn load_model(root: &Path, model_dir: &Path) -> Result<Self, String> {
@@ -157,12 +162,29 @@ impl Recognizer {
         config.decoding_method = c"greedy_search".as_ptr();
         let model = NonNull::new(unsafe { (api.create)(&config).cast_mut() })
             .ok_or("Sherpa could not initialize the recognition model")?;
-        Ok(Self { api, model })
+        let is_nemotron = model_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("nemotron"));
+        Ok(Self {
+            api,
+            model,
+            is_nemotron,
+        })
     }
 
     pub(super) fn stream(&self) -> Result<Stream<'_>, String> {
         let stream = NonNull::new(unsafe { (self.api.stream)(self.model.as_ptr()).cast_mut() })
             .ok_or("Sherpa could not create a recognition stream")?;
+        if self.is_nemotron {
+            unsafe {
+                (self.api.set_option)(
+                    stream.as_ptr(),
+                    c"language".as_ptr(),
+                    c"en".as_ptr(),
+                );
+            }
+        }
         Ok(Stream {
             recognizer: self,
             stream,
@@ -229,7 +251,10 @@ impl Stream<'_> {
     pub(super) fn finish(mut self) -> String {
         // The encoder needs lookahead for its final chunk. Avoid dropping the final
         // syllable when push-to-talk is released without trailing silence.
-        self.accept(&[0.0; 19200], 24_000);
+        // 400 ms (9600 samples at 24 kHz) covers 2.5x Nemotron's 160 ms chunk without
+        // adding 800 ms of tail padding latency to every local turn.
+        let tail = if self.recognizer.is_nemotron { 9600 } else { 19200 };
+        self.accept(&[0.0; 19200][..tail], 24_000);
         unsafe { (self.recognizer.api.finish)(self.stream.as_ptr()) };
         self.decode();
         self.text()
@@ -398,6 +423,131 @@ mod tests {
             assert_eq!(rate, 24_000);
             assert!(audio.len() > 12_000 && peak > 0.05);
             assert!(audio.iter().all(|s| s.is_finite()));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires local nemotron speech pack and Layer C PCM fixtures"]
+    fn layer_c_five_commands_nemotron() {
+        let root = root().unwrap();
+        let fixture_dir = PathBuf::from(std::env::var_os("ARGUS_LAYER_C_FIXTURES").unwrap());
+        let model = Recognizer::load(&root, NEMOTRON).unwrap();
+        assert!(model.is_nemotron);
+        for (name, active_exe, active_site, expected_kind, expected_target_sub) in [
+            ("open_notepad", None, None, crate::jarvis::ActionKind::Launch, "notepad"),
+            (
+                "write_hello_world",
+                Some("notepad"),
+                None,
+                crate::jarvis::ActionKind::Write,
+                "hello world",
+            ),
+            ("open_calculator", None, None, crate::jarvis::ActionKind::Launch, "calc"),
+            (
+                "calc_25_times_8",
+                Some("calculatorapp"),
+                None,
+                crate::jarvis::ActionKind::CalculatorInput,
+                "25*8",
+            ),
+            (
+                "close_calculator",
+                Some("calculatorapp"),
+                None,
+                crate::jarvis::ActionKind::CloseActive,
+                "",
+            ),
+            ("open_chrome", None, None, crate::jarvis::ActionKind::Launch, "chrome"),
+            (
+                "search_youtube",
+                Some("chrome"),
+                None,
+                crate::jarvis::ActionKind::OpenUrl,
+                "youtube.com/results?search_query=React+tutorials",
+            ),
+            (
+                "youtube_inpage_search",
+                Some("chrome"),
+                Some("youtube"),
+                crate::jarvis::ActionKind::UiControl(crate::jarvis::UiControlOp::TypeInField {
+                    field: "visible search field".into(),
+                    text: "React tutorials".into(),
+                }),
+                "",
+            ),
+            (
+                "select_video_result",
+                Some("chrome"),
+                Some("youtube"),
+                crate::jarvis::ActionKind::UiControl(crate::jarvis::UiControlOp::ClickOrdinal {
+                    ordinal: 1,
+                    kind_hint: "video".into(),
+                }),
+                "",
+            ),
+            (
+                "pause_video",
+                Some("chrome"),
+                Some("youtube"),
+                crate::jarvis::ActionKind::Media(crate::jarvis::MediaCommand::Pause),
+                "",
+            ),
+            ("scroll_down", Some("chrome"), None, crate::jarvis::ActionKind::ScrollDown, ""),
+            ("scroll_more", Some("chrome"), None, crate::jarvis::ActionKind::ScrollMore, ""),
+            ("close_tab", Some("chrome"), None, crate::jarvis::ActionKind::CloseTab, ""),
+            ("next_tab", Some("chrome"), None, crate::jarvis::ActionKind::NextTab, ""),
+            (
+                "return_notepad",
+                Some("chrome"),
+                None,
+                crate::jarvis::ActionKind::SwitchWindow,
+                "",
+            ),
+        ] {
+            let pcm_path = fixture_dir.join(format!("{name}.pcm"));
+            if !pcm_path.exists() {
+                continue;
+            }
+            let pcm = std::fs::read(&pcm_path).unwrap();
+            let started = Instant::now();
+            let mut stream = model.stream().unwrap();
+            let mut first_partial_ms = None;
+            let mut fast_partial_ms = None;
+            for (i, chunk) in pcm.chunks(4800).enumerate() {
+                let samples = chunk
+                    .chunks_exact(2)
+                    .map(|p| f32::from(i16::from_le_bytes([p[0], p[1]])) / 32768.0)
+                    .collect::<Vec<_>>();
+                stream.accept(&samples, 24_000);
+                let partial = stream.text();
+                if first_partial_ms.is_none() && !partial.is_empty() {
+                    first_partial_ms = Some((i + 1) * 100);
+                }
+                if fast_partial_ms.is_none() && crate::jarvis::is_fast_complete_partial(&partial) {
+                    fast_partial_ms = Some((i + 1) * 100);
+                }
+            }
+            let flush = Instant::now();
+            let text = stream.finish();
+            let flush_ms = flush.elapsed().as_millis();
+            let total_ms = started.elapsed().as_millis();
+            let action = crate::jarvis::match_fast_with_context(&text, active_exe, active_site)
+                .unwrap_or_else(|| panic!("{name}: expected local route match for transcript {text:?}"));
+            eprintln!(
+                "LAYER_C {name}: transcript={text:?} kind={:?} target={:?} first_partial_audio_ms={first_partial_ms:?} fast_partial_audio_ms={fast_partial_ms:?} flush_ms={flush_ms} total_ms={total_ms}",
+                action.kind, action.target
+            );
+            assert_eq!(action.kind, expected_kind, "{name}: {text:?}");
+            if !expected_target_sub.is_empty() {
+                assert!(
+                    action
+                        .target
+                        .to_ascii_lowercase()
+                        .contains(&expected_target_sub.to_ascii_lowercase()),
+                    "{name}: expected target containing {expected_target_sub:?}, got {:?}",
+                    action.target
+                );
+            }
         }
     }
 }
