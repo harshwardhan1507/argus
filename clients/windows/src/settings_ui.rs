@@ -97,7 +97,7 @@ fn snapshot_json(s: &UiSnapshot) -> String {
     hist.push(']');
     let v = &s.settings.visual;
     format!(
-        r#"{{"status":{},"state":{},"talk_keys":{},"talking":{},"mic_level":{:.3},"voice":{},"inputs":{},"history":{},"settings":{{"model":{},"fast_model":{},"live_model":{},"mode":{},"drive_allowed":{},"voice_enabled":{},"control_enabled":{},"speak":{},"private":{},"stt":{},"input_device":{},"output_device":{},"listen_mode":{},"tts_engine":{},"tts_voice":{},"tts_speed":{},"tts_volume":{},"vad_sensitivity":{},"reduce_rumble":{},"endpoint_ms":{},"isle_theme":{},"smoke_opacity":{},"visual":{{"preset":{},"theme":{},"accent":{},"cursor_scale":{:.2},"cursor_speed":{:.2},"anim_intensity":{:.2},"motion_trail":{},"target_highlight":{},"opacity":{:.2},"sound_effects":{},"reduced_motion":{}}}}}}}"#,
+        r#"{{"status":{},"state":{},"talk_keys":{},"talking":{},"mic_level":{:.3},"voice":{},"inputs":{},"history":{},"settings":{{"model":{},"fast_model":{},"live_model":{},"mode":{},"drive_allowed":{},"voice_enabled":{},"control_enabled":{},"speak":{},"private":{},"stt":{},"input_device":{},"output_device":{},"listen_mode":{},"tts_engine":{},"tts_voice":{},"tts_speed":{},"tts_volume":{},"vad_sensitivity":{},"reduce_rumble":{},"endpoint_ms":{},"isle_theme":{},"smoke_opacity":{},"turbo_mode":{},"visual":{{"preset":{},"theme":{},"accent":{},"cursor_scale":{:.2},"cursor_speed":{:.2},"anim_intensity":{:.2},"motion_trail":{},"target_highlight":{},"opacity":{:.2},"sound_effects":{},"reduced_motion":{}}}}}}}"#,
         json_escape(&s.status),
         json_escape(&s.state),
         json_escape(&s.talk_keys),
@@ -128,6 +128,7 @@ fn snapshot_json(s: &UiSnapshot) -> String {
         s.settings.endpoint_ms,
         json_escape(&s.settings.isle_theme),
         s.settings.smoke_opacity,
+        s.settings.turbo_mode,
         json_escape(v.preset.as_str()),
         json_escape(&v.theme),
         json_escape(&v.accent),
@@ -370,6 +371,7 @@ fn handle_conn(
                     "speak" => next.speak = v == "true",
                     "control_enabled" => next.control_enabled = v == "true",
                     "drive_allowed" => next.drive_allowed = v == "true",
+                    "turbo_mode" => next.turbo_mode = v == "true",
                     "preset" => {
                         let p = VisualPreset::parse(&v);
                         let theme = next.visual.theme.clone();

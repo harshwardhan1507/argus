@@ -37,6 +37,7 @@
     mic.value = s.input_device
     el('sidebarSubText').textContent = state.talk_keys
     el('quietStartupToggle').checked = s.visual.sound_effects
+    el('turboModeToggle').checked = !!s.turbo_mode
     el('fullscreenHideToggle').checked = s.visual.reduced_motion
     el('driveAllowed').checked = s.drive_allowed
     el('controlMode').querySelector('[value="drive"]').disabled = !s.drive_allowed
@@ -116,6 +117,7 @@
     persist(key, value)
   }
 
+  el('turboModeToggle').addEventListener('change', event => persist('turbo_mode', event.target.checked))
   const fields = {
     endpointMs: 'endpoint_ms', controlMode: 'mode', listenMode: 'listen_mode',
     modelSpec: 'model', fastModelSpec: 'fast_model'
