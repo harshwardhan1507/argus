@@ -1,0 +1,1152 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="glass">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ARGUS Settings</title>
+  <link rel="stylesheet" href="./argus-isle.css" />
+  <style>
+    body {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+    }
+
+    .settings-window {
+      width: 780px;
+      height: 560px;
+      border-radius: 18px;
+      display: grid;
+      grid-template-columns: 200px 1fr;
+      overflow: hidden;
+    }
+
+    /* Left Sidebar (200px) */
+    .sidebar {
+      background: var(--argus-sidebar-bg);
+      border-right: 1px solid rgba(255, 255, 255, 0.08);
+      padding: 16px 12px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .sidebar-brand {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      padding: 2px 8px 14px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+      margin-bottom: 8px;
+    }
+
+    .brand-mark {
+      width: 24px;
+      height: 24px;
+      border-radius: 8px;
+      background: rgba(255, 255, 255, 0.09);
+      border: 1px solid rgba(255, 255, 255, 0.20);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .brand-title {
+      font-size: 13px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+    }
+
+    .brand-sub {
+      font-size: 10px;
+      color: var(--argus-text-muted);
+    }
+
+    .nav-list {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+
+    .nav-item {
+      width: 100%;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--argus-text-muted);
+      border-radius: 10px;
+      padding: 8px 10px;
+      font-size: 12.5px;
+      font-weight: 500;
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      cursor: pointer;
+      text-align: left;
+      transition:
+        background-color var(--argus-duration-fast) var(--argus-ease),
+        color var(--argus-duration-fast) var(--argus-ease),
+        border-color var(--argus-duration-fast) var(--argus-ease);
+    }
+
+    .nav-item:hover {
+      background: rgba(255, 255, 255, 0.06);
+      color: var(--argus-text);
+    }
+
+    .nav-item.active {
+      background: rgba(255, 255, 255, 0.11);
+      border-color: rgba(255, 255, 255, 0.12);
+      color: #FFFFFF;
+    }
+
+    .nav-item svg {
+      width: 15px;
+      height: 15px;
+      stroke: currentColor;
+      stroke-width: 1.75;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+      fill: none;
+      flex-shrink: 0;
+    }
+
+    .sidebar-status {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 10px;
+      border-radius: 11px;
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      font-size: 11.5px;
+      color: var(--argus-text-muted);
+    }
+
+    .sidebar-status strong {
+      color: var(--argus-text);
+      font-weight: 600;
+      display: block;
+      font-size: 11.5px;
+    }
+
+    /* Main Content Pane */
+    .main {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      min-height: 0;
+    }
+
+    .topbar {
+      height: 54px;
+      padding: 0 22px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-shrink: 0;
+    }
+
+    .topbar-title {
+      font-size: 15px;
+      font-weight: 650;
+      letter-spacing: -0.01em;
+    }
+
+    .topbar-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .content {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 16px 22px 20px;
+    }
+
+    .tab-panel {
+      display: none;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .tab-panel.active {
+      display: flex;
+    }
+
+    /* Setting Rows */
+    .row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 7px 0;
+    }
+
+    .row + .row {
+      border-top: 1px solid rgba(255, 255, 255, 0.06);
+    }
+
+    .row-label {
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .row-label strong {
+      font-size: 12.5px;
+      font-weight: 550;
+      color: var(--argus-text);
+    }
+
+    .row-label span {
+      font-size: 11px;
+      color: var(--argus-text-muted);
+    }
+
+    .row-control {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    .value-pill {
+      font-size: 11.5px;
+      color: var(--argus-text-muted);
+      min-width: 38px;
+      text-align: right;
+      font-family: var(--argus-mono);
+    }
+
+    /* Live Orb Preview */
+    .orb-preview-box {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .orb-stage {
+      width: 56px;
+      height: 56px;
+      border-radius: 16px;
+      background: rgba(0, 0, 0, 0.35);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
+    .preview-orb {
+      width: 28px;
+      height: 28px;
+      border-radius: 14px;
+      background: var(--argus-surface);
+      border: 1px solid rgba(255, 255, 255, 0.28);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      transition: all var(--argus-duration) var(--argus-ease);
+    }
+
+    .preview-orb-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 999px;
+      background: var(--accent-idle);
+      box-shadow: 0 0 10px rgba(255, 255, 255, 0.65);
+    }
+
+    .preview-orb[data-accent="listening"] .preview-orb-dot {
+      background: var(--accent-listening);
+      box-shadow: 0 0 12px rgba(56, 189, 248, 0.85);
+    }
+
+    .preview-orb[data-accent="working"] .preview-orb-dot {
+      background: var(--accent-working);
+      box-shadow: 0 0 12px rgba(167, 139, 250, 0.85);
+    }
+
+    .preview-orb[data-accent="danger"] .preview-orb-dot {
+      background: var(--accent-danger);
+      box-shadow: 0 0 12px rgba(239, 68, 68, 0.85);
+    }
+
+    .preview-orb[data-accent="safe"] .preview-orb-dot {
+      background: var(--accent-safe);
+      box-shadow: 0 0 12px rgba(34, 197, 94, 0.85);
+    }
+
+    /* Grids */
+    .grid-2 {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+    }
+
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+    }
+
+    .tier-card {
+      padding: 10px 12px;
+      border-radius: 12px;
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+    }
+
+    .tier-card .tier-name {
+      font-size: 11px;
+      font-weight: 650;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--argus-text-muted);
+      margin-bottom: 3px;
+    }
+
+    .tier-card .tier-val {
+      font-size: 12.5px;
+      font-weight: 600;
+      margin-bottom: 4px;
+    }
+
+    .tier-card .tier-desc {
+      font-size: 10.5px;
+      color: var(--argus-text-muted);
+    }
+
+    /* Reorder controls */
+    .mod-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 7px 0;
+    }
+
+    .mod-item + .mod-item {
+      border-top: 1px solid rgba(255, 255, 255, 0.06);
+    }
+
+    .mod-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+
+    .mod-icon {
+      width: 26px;
+      height: 26px;
+      border-radius: 8px;
+      background: rgba(255, 255, 255, 0.06);
+      border: 1px solid rgba(255, 255, 255, 0.10);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      color: rgba(255, 255, 255, 0.85);
+    }
+
+    .mod-icon svg {
+      width: 14px;
+      height: 14px;
+      stroke: currentColor;
+      stroke-width: 1.75;
+      fill: none;
+    }
+
+    .reorder-btns {
+      display: inline-flex;
+      gap: 3px;
+    }
+
+    .icon-btn {
+      width: 22px;
+      height: 22px;
+      border-radius: 6px;
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      background: rgba(255, 255, 255, 0.05);
+      color: var(--argus-text-muted);
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 0;
+      font-size: 11px;
+    }
+
+    .icon-btn:hover {
+      background: rgba(255, 255, 255, 0.12);
+      color: #FFFFFF;
+    }
+
+    .diag-output {
+      margin-top: 8px;
+      padding: 8px 10px;
+      border-radius: 9px;
+      font-family: var(--argus-mono);
+      font-size: 11px;
+      color: rgba(255, 255, 255, 0.78);
+      background: rgba(0, 0, 0, 0.28);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      display: none;
+    }
+
+    .diag-output.visible {
+      display: block;
+    }
+
+    .safety-banner {
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      border-color: rgba(34, 197, 94, 0.30);
+      background: rgba(34, 197, 94, 0.06);
+    }
+
+    .safety-banner svg {
+      width: 16px;
+      height: 16px;
+      stroke: #4ADE80;
+      stroke-width: 1.9;
+      fill: none;
+      flex-shrink: 0;
+      margin-top: 1px;
+    }
+  </style>
+</head>
+<body>
+  <div class="settings-window isle-surface">
+    <!-- Left Sidebar (200px) -->
+    <aside class="sidebar">
+      <div>
+        <div class="sidebar-brand">
+          <div class="brand-mark">
+            <span class="status-dot safe"></span>
+          </div>
+          <div>
+            <div class="brand-title">ARGUS</div>
+            <div class="brand-sub">Desktop Assistant</div>
+          </div>
+        </div>
+
+        <nav class="nav-list" role="tablist" aria-label="Settings sections">
+          <button class="nav-item active" role="tab" aria-selected="true" data-tab="general">
+            <svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+            General &amp; Dock
+          </button>
+          <button class="nav-item" role="tab" aria-selected="false" data-tab="models">
+            <svg viewBox="0 0 24 24"><path d="M12 2 2 7l10 5 10-5-10-5Z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/></svg>
+            Assistant &amp; Models
+          </button>
+          <button class="nav-item" role="tab" aria-selected="false" data-tab="voice">
+            <svg viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
+            Voice
+          </button>
+          <button class="nav-item" role="tab" aria-selected="false" data-tab="modules">
+            <svg viewBox="0 0 24 24"><path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4"/></svg>
+            Modules &amp; Pages
+          </button>
+          <button class="nav-item" role="tab" aria-selected="false" data-tab="privacy">
+            <svg viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/></svg>
+            Privacy &amp; Safety
+          </button>
+        </nav>
+      </div>
+
+      <div class="sidebar-status">
+        <span class="status-dot online" id="sidebarDot"></span>
+        <div>
+          <strong id="sidebarStatusText">Online</strong>
+          <span id="sidebarSubText">Bridge ready</span>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Content -->
+    <main class="main">
+      <header class="topbar">
+        <div class="topbar-title" id="topbarTitle">General &amp; Dock</div>
+        <div class="topbar-right">
+          <span class="badge safe"><span class="status-dot safe"></span>Instant-apply</span>
+        </div>
+      </header>
+
+      <div class="content isle-scroll">
+        <!-- TAB 1: General & Dock -->
+        <section class="tab-panel active" id="tab-general" role="tabpanel">
+          <div>
+            <div class="bento-title">Appearance &amp; Material</div>
+            <div class="bento-card">
+              <div class="row">
+                <div class="row-label">
+                  <strong>Theme Mode</strong>
+                  <span>Obsidian surface style for dock and overlays</span>
+                </div>
+                <div class="segmented" id="themeSegmented" role="group" aria-label="Theme Mode">
+                  <button type="button" data-theme-opt="black" aria-pressed="false">Black</button>
+                  <button type="button" data-theme-opt="glass" aria-pressed="true">Glass</button>
+                  <button type="button" data-theme-opt="clear" aria-pressed="false">Clear Glass</button>
+                </div>
+              </div>
+              <div class="row">
+                <div class="row-label">
+                  <strong>Smoke Opacity</strong>
+                  <span>Controls Glass backdrop density</span>
+                </div>
+                <div class="row-control">
+                  <input class="isle-slider" id="smokeSlider" type="range" min="35" max="96" value="82" />
+                  <span class="value-pill" id="smokeValue">82%</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div>
+            <div class="bento-title">Dock Behavior</div>
+            <div class="bento-card">
+              <div class="row">
+                <div class="row-label">
+                  <strong>Quiet startup</strong>
+                  <span>Launch collapsed as the 28×28 idle orb</span>
+                </div>
+                <label class="switch">
+                  <input type="checkbox" id="quietStartupToggle" checked />
+                  <span class="switch-track"></span>
+                </label>
+              </div>
+              <div class="row">
+                <div class="row-label">
+                  <strong>Fullscreen auto-hide</strong>
+                  <span>Hide dock during games and fullscreen video</span>
+                </div>
+                <label class="switch">
+                  <input type="checkbox" id="fullscreenHideToggle" checked />
+                  <span class="switch-track"></span>
+                </label>
+              </div>
+              <div class="row">
+                <div class="row-label">
+                  <strong>Right margin &amp; Hover dwell</strong>
+                  <span>Edge clearance and pill expansion delay</span>
+                </div>
+                <div class="row-control">
+                  <span class="badge muted" id="rightMarginReadout">8 px</span>
+                  <span class="badge muted" id="hoverDwellReadout">120 ms</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div>
+              <div class="bento-title">Global Shortcuts</div>
+              <div class="bento-card">
+                <div class="row">
+                  <div class="row-label"><strong>Voice / Ask</strong></div>
+                  <div class="row-control">
+                    <span class="keycap">Ctrl</span>
+                    <span class="keycap">Shift</span>
+                    <span class="keycap">Space</span>
+                  </div>
+                </div>
+                <div class="row">
+                  <div class="row-label"><strong>Emergency Stop</strong></div>
+                  <div class="row-control">
+                    <span class="keycap">Esc×2</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div>
+              <div class="bento-title">Live Orb Preview</div>
+              <div class="bento-card orb-preview-box">
+                <div class="orb-stage">
+                  <div class="preview-orb" id="previewOrb" data-accent="idle">
+                    <span class="preview-orb-dot"></span>
+                  </div>
+                </div>
+                <div style="flex:1;min-width:0;">
+                  <div style="font-size:12px;font-weight:600;margin-bottom:6px;">Preview State</div>
+                  <div style="display:flex;flex-wrap:wrap;gap:4px;">
+                    <button class="btn btn-sm" type="button" data-preview-accent="idle">Idle</button>
+                    <button class="btn btn-sm" type="button" data-preview-accent="listening">Listen</button>
+                    <button class="btn btn-sm" type="button" data-preview-accent="working">Work</button>
+                    <button class="btn btn-sm" type="button" data-preview-accent="danger">Stop</button>
+                    <button class="btn btn-sm" type="button" data-preview-accent="safe">Done</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 2: Assistant & Models -->
+        <section class="tab-panel" id="tab-models" role="tabpanel">
+          <div>
+            <div class="bento-title">3-Tier Router Status</div>
+            <div class="grid-3">
+              <div class="tier-card">
+                <div class="tier-name">Tier 1 · Fast</div>
+                <div class="tier-val" id="tier1Status">Ready</div>
+                <div class="tier-desc">Voice intents &amp; quick chat</div>
+              </div>
+              <div class="tier-card">
+                <div class="tier-name">Tier 2 · Worker</div>
+                <div class="tier-val" id="tier2Status">Standby</div>
+                <div class="tier-desc">Tool calls &amp; coding CLIs</div>
+              </div>
+              <div class="tier-card">
+                <div class="tier-name">Tier 3 · Deep</div>
+                <div class="tier-val" id="tier3Status">Standby</div>
+                <div class="tier-desc">Complex reasoning &amp; review</div>
+              </div>
+            </div>
+          </div>
+
+          <div>
+            <div class="bento-title">Auto-Detected CLIs</div>
+            <div class="bento-card">
+              <div class="row">
+                <div class="row-label"><strong>agy</strong><span>Antigravity CLI agent</span></div>
+                <span class="badge safe" id="cliAgyBadge">Detected</span>
+              </div>
+              <div class="row">
+                <div class="row-label"><strong>Claude Code</strong><span>Anthropic local CLI</span></div>
+                <span class="badge muted" id="cliClaudeBadge">Checking</span>
+              </div>
+              <div class="row">
+                <div class="row-label"><strong>Codex</strong><span>OpenAI local CLI</span></div>
+                <span class="badge muted" id="cliCodexBadge">Checking</span>
+              </div>
+            </div>
+          </div>
+
+          <div>
+            <div class="bento-title">API Key Status (Vault-Managed — Raw Keys Never Stored in DOM)</div>
+            <div class="bento-card">
+              <div class="row">
+                <div class="row-label"><strong>NVIDIA NIM</strong><span>Stored in Windows Credential Manager</span></div>
+                <span class="badge muted" id="keyNimBadge">Not set</span>
+              </div>
+              <div class="row">
+                <div class="row-label"><strong>Gemini</strong><span>Stored in Windows Credential Manager</span></div>
+                <span class="badge muted" id="keyGeminiBadge">Not set</span>
+              </div>
+              <div class="row">
+                <div class="row-label"><strong>OpenAI</strong><span>Stored in Windows Credential Manager</span></div>
+                <span class="badge muted" id="keyOpenaiBadge">Not set</span>
+              </div>
+            </div>
+          </div>
+
+          <div>
+            <div class="bento-title">Routing Preferences</div>
+            <div class="bento-card">
+              <div class="row">
+                <div class="row-label">
+                  <strong>Effort Level</strong>
+                  <span>Balances latency against reasoning depth</span>
+                </div>
+                <div class="segmented" id="effortSegmented" role="group" aria-label="Effort Level">
+                  <button type="button" data-effort="low" aria-pressed="false">Low</button>
+                  <button type="button" data-effort="balanced" aria-pressed="true">Balanced</button>
+                  <button type="button" data-effort="high" aria-pressed="false">High</button>
+                </div>
+              </div>
+              <div class="row">
+                <div class="row-label">
+                  <strong>3-min warm keep-alive</strong>
+                  <span>Keep Tier 2 worker session warm after use</span>
+                </div>
+                <label class="switch">
+                  <input type="checkbox" id="keepAliveToggle" checked />
+                  <span class="switch-track"></span>
+                </label>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 3: Voice -->
+        <section class="tab-panel" id="tab-voice" role="tabpanel">
+          <div>
+            <div class="bento-title">Input &amp; Recognition</div>
+            <div class="bento-card">
+              <div class="row">
+                <div class="row-label"><strong>Microphone</strong><span>Primary capture device</span></div>
+                <select class="isle-select" id="micSelect">
+                  <option value="default">System Default</option>
+                </select>
+              </div>
+              <div class="row">
+                <div class="row-label"><strong>STT Engine</strong><span>Local streaming speech recognition</span></div>
+                <div class="segmented" id="sttSegmented" role="group" aria-label="STT Engine">
+                  <button type="button" data-stt="zipformer" aria-pressed="true">Zipformer</button>
+                  <button type="button" data-stt="nemotron" aria-pressed="false">Nemotron</button>
+                </div>
+              </div>
+              <div class="row">
+                <div class="row-label"><strong>Language</strong><span>Recognition and transcript biasing</span></div>
+                <select class="isle-select" id="langSelect">
+                  <option value="en">English</option>
+                  <option value="hi">Hindi</option>
+                  <option value="hinglish">Hinglish</option>
+                </select>
+              </div>
+            </div>
+          </div>
+
+          <div>
+            <div class="bento-title">Wake Word &amp; Output</div>
+            <div class="bento-card">
+              <div class="row">
+                <div class="row-label"><strong>Wake Word</strong><span>Hands-free activation phrase</span></div>
+                <div class="row-control">
+                  <span class="keycap">"Argus"</span>
+                  <label class="switch">
+                    <input type="checkbox" id="wakeWordToggle" checked />
+                    <span class="switch-track"></span>
+                  </label>
+                </div>
+              </div>
+              <div class="row">
+                <div class="row-label"><strong>TTS Voice</strong><span>Spoken response synthesizer</span></div>
+                <select class="isle-select" id="ttsVoiceSelect">
+                  <option value="default">System Default</option>
+                  <option value="aria">Aria (Natural)</option>
+                  <option value="guy">Guy (Neural)</option>
+                  <option value="neerja">Neerja (Indian EN)</option>
+                </select>
+              </div>
+              <div class="row">
+                <div class="row-label">
+                  <strong>Audio Pipeline Check</strong>
+                  <span>Test microphone, VAD, STT, and speaker output</span>
+                </div>
+                <button class="btn btn-sm" id="runDiagnosticsBtn" type="button">Run Diagnostics</button>
+              </div>
+              <div class="diag-output" id="diagOutput"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 4: Modules & Pages -->
+        <section class="tab-panel" id="tab-modules" role="tabpanel">
+          <div>
+            <div class="bento-title">Vertical Pill Icons &amp; Order</div>
+            <div class="bento-card" id="modulesList">
+              <!-- Populated and reorderable via JS -->
+            </div>
+          </div>
+
+          <div>
+            <div class="bento-title">MCP Connectors</div>
+            <div class="bento-card">
+              <div class="row">
+                <div class="row-label"><strong>MCP Bridge</strong><span>Local Model Context Protocol servers</span></div>
+                <span class="badge safe" id="mcpStatusBadge">Connected</span>
+              </div>
+              <div class="row">
+                <div class="row-label"><strong>Active Servers</strong><span>Loaded from user workspace configuration</span></div>
+                <span class="badge muted" id="mcpCountBadge">0 servers</span>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 5: Privacy & Safety -->
+        <section class="tab-panel" id="tab-privacy" role="tabpanel">
+          <div class="bento-card safety-banner">
+            <svg viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/><path d="m9 12 2 2 4-4"/></svg>
+            <div>
+              <div style="font-size:12.5px;font-weight:650;color:#DCFCE7;margin-bottom:2px;">Non-Bypassable Safety Guardrails Active</div>
+              <div style="font-size:11.5px;line-height:1.4;color:rgba(255,255,255,0.78);">
+                Destructive file operations, external sends, payments, and privileged actions always require explicit user confirmation via the dock safety prompt (<span class="keycap">Esc</span> / <span class="keycap">Enter</span>). These gates cannot be disabled in Settings.
+              </div>
+            </div>
+          </div>
+
+          <div>
+            <div class="bento-title">Context &amp; Screen Privacy</div>
+            <div class="bento-card">
+              <div class="row">
+                <div class="row-label">
+                  <strong>Screen reading</strong>
+                  <span>Allow ARGUS to capture the active window when asked</span>
+                </div>
+                <label class="switch">
+                  <input type="checkbox" id="screenReadToggle" checked />
+                  <span class="switch-track"></span>
+                </label>
+              </div>
+              <div class="row">
+                <div class="row-label">
+                  <strong>Text &amp; UI reading</strong>
+                  <span>Allow accessibility tree text extraction for context</span>
+                </div>
+                <label class="switch">
+                  <input type="checkbox" id="textReadToggle" checked />
+                  <span class="switch-track"></span>
+                </label>
+              </div>
+              <div class="row">
+                <div class="row-label">
+                  <strong>Password-manager blackout</strong>
+                  <span>Automatically block capture on known vault windows</span>
+                </div>
+                <label class="switch">
+                  <input type="checkbox" id="pwBlackoutToggle" checked />
+                  <span class="switch-track"></span>
+                </label>
+              </div>
+              <div class="row">
+                <div class="row-label">
+                  <strong>Hide dock in screen share</strong>
+                  <span>Applies WDA_EXCLUDEFROMCAPTURE to the dock overlay</span>
+                </div>
+                <label class="switch">
+                  <input type="checkbox" id="hideShareToggle" checked />
+                  <span class="switch-track"></span>
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <div>
+            <div class="bento-title">Session Data</div>
+            <div class="bento-card">
+              <div class="row">
+                <div class="row-label">
+                  <strong>Conversation History</strong>
+                  <span>Remove local transcript turns from active memory</span>
+                </div>
+                <button class="btn btn-sm btn-danger" id="clearConvBtn" type="button">Clear Conversation</button>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <script>
+    (function () {
+      const VALID_THEMES = new Set(['black', 'glass', 'clear']);
+      const TAB_TITLES = {
+        general: 'General & Dock',
+        models: 'Assistant & Models',
+        voice: 'Voice',
+        modules: 'Modules & Pages',
+        privacy: 'Privacy & Safety'
+      };
+
+      const MODULE_DEFS = [
+        { id: 'voice', name: 'Voice / Ask', desc: 'Microphone & quick command capsule', enabled: true, icon: '<path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/>' },
+        { id: 'calendar', name: 'Calendar', desc: 'Upcoming events & daily agenda', enabled: true, icon: '<rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/>' },
+        { id: 'gmail', name: 'Gmail', desc: 'Unread priority inbox summary', enabled: true, icon: '<rect x="2" y="4" width="20" height="16" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/>' },
+        { id: 'github', name: 'GitHub', desc: 'Pull requests & review alerts', enabled: true, icon: '<circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M13 6h3a2 2 0 0 1 2 2v7"/><line x1="6" y1="9" x2="6" y2="21"/>' },
+        { id: 'pdf', name: 'PDF Notes', desc: 'Local document Q&A cards', enabled: true, icon: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><polyline points="14 2 14 8 20 8"/>' },
+        { id: 'activity', name: 'Activity', desc: 'Recent tasks & agent telemetry', enabled: true, icon: '<polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/>' }
+      ];
+
+      let modulesState = MODULE_DEFS.map(function (m) { return Object.assign({}, m); });
+
+      function sendCommand(payload) {
+        if (window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === 'function') {
+          window.chrome.webview.postMessage(payload);
+        }
+      }
+
+      function emitSetting(key, value) {
+        sendCommand({ type: 'setting_changed', key: key, value: value });
+      }
+
+      function setTheme(mode) {
+        if (!VALID_THEMES.has(mode)) return;
+        document.documentElement.dataset.theme = mode;
+        document.querySelectorAll('#themeSegmented button').forEach(function (btn) {
+          btn.setAttribute('aria-pressed', btn.dataset.themeOpt === mode ? 'true' : 'false');
+        });
+      }
+
+      function setSmoke(opacity) {
+        const num = Number(opacity);
+        if (!Number.isFinite(num)) return;
+        const clamped = Math.max(0.35, Math.min(0.96, num));
+        document.documentElement.style.setProperty('--argus-smoke', String(clamped));
+        const pct = Math.round(clamped * 100);
+        document.getElementById('smokeSlider').value = String(pct);
+        document.getElementById('smokeValue').textContent = pct + '%';
+      }
+
+      function switchTab(tabId) {
+        if (!TAB_TITLES[tabId]) return;
+        document.querySelectorAll('.nav-item').forEach(function (b) {
+          const active = b.dataset.tab === tabId;
+          b.classList.toggle('active', active);
+          b.setAttribute('aria-selected', active ? 'true' : 'false');
+        });
+        document.querySelectorAll('.tab-panel').forEach(function (p) {
+          p.classList.toggle('active', p.id === 'tab-' + tabId);
+        });
+        document.getElementById('topbarTitle').textContent = TAB_TITLES[tabId];
+      }
+
+      function setBadge(id, configured, trueText, falseText) {
+        const el = document.getElementById(id);
+        if (!el) return;
+        el.textContent = configured ? trueText : falseText;
+        el.className = 'badge ' + (configured ? 'safe' : 'muted');
+      }
+
+      function renderModules() {
+        const host = document.getElementById('modulesList');
+        host.innerHTML = '';
+        modulesState.forEach(function (mod, idx) {
+          const row = document.createElement('div');
+          row.className = 'mod-item';
+          row.innerHTML =
+            '<div class="mod-left">' +
+              '<div class="mod-icon"><svg viewBox="0 0 24 24">' + mod.icon + '</svg></div>' +
+              '<div class="row-label"><strong>' + mod.name + '</strong><span>' + mod.desc + '</span></div>' +
+            '</div>' +
+            '<div class="row-control">' +
+              '<div class="reorder-btns">' +
+                '<button class="icon-btn" type="button" title="Move up" data-move="up" data-idx="' + idx + '"' + (idx === 0 ? ' disabled' : '') + '>&#9650;</button>' +
+                '<button class="icon-btn" type="button" title="Move down" data-move="down" data-idx="' + idx + '"' + (idx === modulesState.length - 1 ? ' disabled' : '') + '>&#9660;</button>' +
+              '</div>' +
+              '<label class="switch">' +
+                '<input type="checkbox" data-mod-toggle="' + mod.id + '"' + (mod.enabled ? ' checked' : '') + ' />' +
+                '<span class="switch-track"></span>' +
+              '</label>' +
+            '</div>';
+          host.appendChild(row);
+        });
+
+        host.querySelectorAll('[data-move]').forEach(function (btn) {
+          btn.addEventListener('click', function () {
+            const idx = Number(btn.dataset.idx);
+            const target = btn.dataset.move === 'up' ? idx - 1 : idx + 1;
+            if (target < 0 || target >= modulesState.length) return;
+            const tmp = modulesState[idx];
+            modulesState[idx] = modulesState[target];
+            modulesState[target] = tmp;
+            renderModules();
+            emitSetting('modules_order', modulesState.map(function (m) { return m.id; }));
+          });
+        });
+
+        host.querySelectorAll('[data-mod-toggle]').forEach(function (cb) {
+          cb.addEventListener('change', function () {
+            const id = cb.dataset.modToggle;
+            const found = modulesState.find(function (m) { return m.id === id; });
+            if (found) found.enabled = cb.checked;
+            emitSetting('module_enabled.' + id, cb.checked);
+          });
+        });
+      }
+
+      function applySnapshot(data) {
+        if (!data || typeof data !== 'object') return;
+        const kind = data.type || data.event;
+
+        if (kind === 'theme_changed' || kind === 'ThemeChanged') {
+          if (data.mode) setTheme(data.mode);
+          if (data.smoke_opacity !== undefined) setSmoke(data.smoke_opacity);
+          return;
+        }
+        if (kind === 'diagnostics_result') {
+          const out = document.getElementById('diagOutput');
+          out.textContent = data.summary || 'Diagnostics complete.';
+          out.classList.add('visible');
+          return;
+        }
+
+        if (data.theme) setTheme(data.theme);
+        if (data.smoke_opacity !== undefined) setSmoke(data.smoke_opacity);
+        if (typeof data.quiet_startup === 'boolean') document.getElementById('quietStartupToggle').checked = data.quiet_startup;
+        if (typeof data.fullscreen_hide === 'boolean') document.getElementById('fullscreenHideToggle').checked = data.fullscreen_hide;
+        if (data.right_margin_px !== undefined) document.getElementById('rightMarginReadout').textContent = data.right_margin_px + ' px';
+        if (data.hover_dwell_ms !== undefined) document.getElementById('hoverDwellReadout').textContent = data.hover_dwell_ms + ' ms';
+        if (typeof data.keep_alive === 'boolean') document.getElementById('keepAliveToggle').checked = data.keep_alive;
+        if (typeof data.wake_word === 'boolean') document.getElementById('wakeWordToggle').checked = data.wake_word;
+        if (typeof data.screen_read === 'boolean') document.getElementById('screenReadToggle').checked = data.screen_read;
+        if (typeof data.text_read === 'boolean') document.getElementById('textReadToggle').checked = data.text_read;
+        if (typeof data.pw_blackout === 'boolean') document.getElementById('pwBlackoutToggle').checked = data.pw_blackout;
+        if (typeof data.hide_in_share === 'boolean') document.getElementById('hideShareToggle').checked = data.hide_in_share;
+
+        if (data.online === false) {
+          document.getElementById('sidebarDot').className = 'status-dot danger';
+          document.getElementById('sidebarStatusText').textContent = 'Offline';
+        } else if (data.online === true) {
+          document.getElementById('sidebarDot').className = 'status-dot online';
+          document.getElementById('sidebarStatusText').textContent = 'Online';
+        }
+
+        if (data.clis) {
+          setBadge('cliAgyBadge', !!data.clis.agy, 'Detected', 'Missing');
+          setBadge('cliClaudeBadge', !!data.clis.claude, 'Detected', 'Missing');
+          setBadge('cliCodexBadge', !!data.clis.codex, 'Detected', 'Missing');
+        }
+
+        // Only boolean status flags accepted — never inject raw API keys into the DOM
+        if (data.api_keys_configured) {
+          setBadge('keyNimBadge', !!data.api_keys_configured.nvidia_nim, 'Configured', 'Not set');
+          setBadge('keyGeminiBadge', !!data.api_keys_configured.gemini, 'Configured', 'Not set');
+          setBadge('keyOpenaiBadge', !!data.api_keys_configured.openai, 'Configured', 'Not set');
+        }
+
+        if (Array.isArray(data.microphones)) {
+          const sel = document.getElementById('micSelect');
+          sel.innerHTML = '';
+          data.microphones.forEach(function (name) {
+            const opt = document.createElement('option');
+            opt.value = name;
+            opt.textContent = name;
+            sel.appendChild(opt);
+          });
+          if (data.selected_mic) sel.value = data.selected_mic;
+        }
+
+        if (data.stt_engine) {
+          document.querySelectorAll('#sttSegmented button').forEach(function (b) {
+            b.setAttribute('aria-pressed', b.dataset.stt === data.stt_engine ? 'true' : 'false');
+          });
+        }
+        if (data.language) document.getElementById('langSelect').value = data.language;
+        if (data.tts_voice) document.getElementById('ttsVoiceSelect').value = data.tts_voice;
+        if (data.effort) {
+          document.querySelectorAll('#effortSegmented button').forEach(function (b) {
+            b.setAttribute('aria-pressed', b.dataset.effort === data.effort ? 'true' : 'false');
+          });
+        }
+        if (typeof data.mcp_count === 'number') {
+          document.getElementById('mcpCountBadge').textContent = data.mcp_count + (data.mcp_count === 1 ? ' server' : ' servers');
+        }
+      }
+
+      // Wire sidebar tabs
+      document.querySelectorAll('.nav-item').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          switchTab(btn.dataset.tab);
+        });
+      });
+
+      // Theme & Smoke
+      document.querySelectorAll('#themeSegmented button').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          const mode = btn.dataset.themeOpt;
+          setTheme(mode);
+          emitSetting('theme', mode);
+        });
+      });
+
+      document.getElementById('smokeSlider').addEventListener('input', function (e) {
+        const opacity = Number(e.target.value) / 100;
+        setSmoke(opacity);
+        emitSetting('smoke_opacity', opacity);
+      });
+
+      // Live Orb Preview
+      document.querySelectorAll('[data-preview-accent]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          document.getElementById('previewOrb').dataset.accent = btn.dataset.previewAccent;
+        });
+      });
+
+      // Segmented controls
+      document.querySelectorAll('#effortSegmented button').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          const val = btn.dataset.effort;
+          document.querySelectorAll('#effortSegmented button').forEach(function (b) {
+            b.setAttribute('aria-pressed', b === btn ? 'true' : 'false');
+          });
+          emitSetting('effort', val);
+        });
+      });
+
+      document.querySelectorAll('#sttSegmented button').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          const val = btn.dataset.stt;
+          document.querySelectorAll('#sttSegmented button').forEach(function (b) {
+            b.setAttribute('aria-pressed', b === btn ? 'true' : 'false');
+          });
+          emitSetting('stt_engine', val);
+        });
+      });
+
+      // Checkboxes
+      const TOGGLE_MAP = [
+        ['quietStartupToggle', 'quiet_startup'],
+        ['fullscreenHideToggle', 'fullscreen_hide'],
+        ['keepAliveToggle', 'keep_alive'],
+        ['wakeWordToggle', 'wake_word'],
+        ['screenReadToggle', 'screen_read'],
+        ['textReadToggle', 'text_read'],
+        ['pwBlackoutToggle', 'pw_blackout'],
+        ['hideShareToggle', 'hide_in_share']
+      ];
+      TOGGLE_MAP.forEach(function (pair) {
+        document.getElementById(pair[0]).addEventListener('change', function (e) {
+          emitSetting(pair[1], e.target.checked);
+        });
+      });
+
+      // Selects
+      document.getElementById('micSelect').addEventListener('change', function (e) {
+        emitSetting('input_device', e.target.value);
+      });
+      document.getElementById('langSelect').addEventListener('change', function (e) {
+        emitSetting('language', e.target.value);
+      });
+      document.getElementById('ttsVoiceSelect').addEventListener('change', function (e) {
+        emitSetting('tts_voice', e.target.value);
+      });
+
+      // Actions
+      document.getElementById('runDiagnosticsBtn').addEventListener('click', function () {
+        const out = document.getElementById('diagOutput');
+        out.textContent = 'Running audio & pipeline diagnostics…';
+        out.classList.add('visible');
+        sendCommand({ type: 'run_diagnostics' });
+      });
+
+      document.getElementById('clearConvBtn').addEventListener('click', function () {
+        sendCommand({ type: 'clear_conversation' });
+      });
+
+      // Incoming WebView2 messages (event-driven, zero polling)
+      if (window.chrome && window.chrome.webview && typeof window.chrome.webview.addEventListener === 'function') {
+        window.chrome.webview.addEventListener('message', function (ev) {
+          let msg = ev.data;
+          if (typeof msg === 'string') {
+            try { msg = JSON.parse(msg); } catch (_) { return; }
+          }
+          applySnapshot(msg);
+        });
+      }
+
+      renderModules();
+
+      window.argusSettings = {
+        applySnapshot: applySnapshot,
+        setTheme: setTheme,
+        setSmoke: setSmoke,
+        switchTab: switchTab
+      };
+    })();
+  </script>
+</body>
+</html>

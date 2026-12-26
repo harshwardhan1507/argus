@@ -18,10 +18,10 @@ from ..commands import Command, parse_line
 from ..config import Config
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
 
-_INIT_S = 25
-_FIRST_RESPONSE_S = 35
-_STREAM_IDLE_S = 20
-_TOTAL_TURN_S = 85
+_INIT_S = 8
+_FIRST_RESPONSE_S = 8
+_STREAM_IDLE_S = 7
+_TOTAL_TURN_S = 35
 _KEEP_ALIVE_S = 180
 _CLOSE_S = 2
 _MAX_PLAN_LINES = 64

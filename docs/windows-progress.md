@@ -16,17 +16,17 @@ Last verified December 26, 2026. All times are UTC. See the [Windows roadmap](wi
 | Dec 26 | Phase 4 background targeting & UIA ([PR #12](https://github.com/harshwardhan1507/argus/pull/12), `1216be4`) | Fixed `resolve_target` / `no_target_app` background targeting, added newest-frame-only capture with `FrameStats`/`FrameSlot` and vault blackout tests, and local-first numbered UIA controls (`uia.rs`, `win/ax.rs`). |
 | Dec 26 | Maintenance & dependency PRs ([PR #5](https://github.com/harshwardhan1507/argus/pull/5), `6b8cf40`; [PR #2](https://github.com/harshwardhan1507/argus/pull/2), `f4efd05`) | Merged Cargo and GitHub Actions SHA bumps. Closed stale Python bump PR #3 without merging. |
 
-## Open work (Phase 5 — `phase5/cursor-and-dpi`)
+| Dec 26 | Phase 5 click-through cursor, badges & multi-DPI ([PR #13](https://github.com/harshwardhan1507/argus/pull/13), `b374ca2`) | Added `WS_EX_TRANSPARENT` to `FreefallArrow`, live `GetCursorPos` init, clamped `window_ack_point`, OS-neutral `badges.rs`, multi-DPI helpers/tests in `frame.rs`, and `windows-strings 0.101.0` `BSTR` fixes. Live GDI badge wire-up and real mixed-DPI QA remain **UNVERIFIED**. |
 
-- **Fulfilled (code, review approved, unit tests passing):**
-  - Click-through `WS_EX_TRANSPARENT` spring cursor (`FreefallArrow`) in [win/app.rs](../clients/windows/src/win/app.rs), replacing the hard-coded `(500.0, 500.0)` init with live `GetCursorPos`. Action execution remains decoupled from `TIMER_ARROW_ANIM`.
-  - Clamped `window_ack_point` for scaled/compact rects plus endpoint convergence, mid-flight retarget continuity, and `reduced_motion` tests in [motion.rs](../clients/windows/src/motion.rs).
-  - OS-neutral numbered control badge layout library in [badges.rs](../clients/windows/src/badges.rs) (DPI scaling, 4-edge viewport clamping, right-then-down collision avoidance, `hit_test`).
-  - Multi-DPI (`BASE_DPI = 96`, `dpi_scale`, `logical_to_physical`, `physical_to_logical`) and mixed-DPI dual-monitor (incl. negative origin `x = -1920`) round-trip tests in [frame.rs](../clients/windows/src/frame.rs).
-  - Fixed `windows-strings 0.101.0` `BSTR` `Display` removal across [win/ax.rs](../clients/windows/src/win/ax.rs), [win/ground.rs](../clients/windows/src/win/ground.rs), and [win/input.rs](../clients/windows/src/win/input.rs) using `String::from_utf16_lossy`.
-  - Local verification: `cargo fmt --all` clean; `cargo test --locked -p freefall-windows --lib --tests` passed **164 lib (1 ignored)** + **2 `brain_connection_hint`** + **2 `brain_platform`** + **8 `e2e_windows`**.
-- **Remaining (integration & live-hardware verification — UNVERIFIED):**
-  - Wire `badges::layout_badges` into GDI `ink_proc` (or Phase 6 overlay) so numbered badges render live on screen.
-  - Real-hardware manual QA on 100% / 125% / 150% and mixed-DPI multi-monitor desktops verifying click-through behavior, cursor glide targets, and click accuracy.
+## Open work (Phase 6 — `phase6/right-edge-dock`)
 
-Phase 6 (right-edge floating dock, 5-tab WebView2 settings UI, `WDA_EXCLUDEFROMCAPTURE`, `PostWebMessageAsJson`, and `win/app.rs` modularization) is next after Phase 5 merges and UI mockups are approved.
+- **Approved mockups:** Isle obsidian-glass right-edge dock (5 states), 5-tab Raycast/iOS Settings UI (`780×560`), and `1920×1080` pixel placement blueprint approved before coding.
+- **Fulfilled (code, review approved after `120 ms` / `0.82` alignment, tests passing):**
+  - OS-neutral `DockMachine` & DPI-scaled blueprint geometry in [dock.rs](../clients/windows/src/dock.rs) (`28×28`, `48×240`, `260×56`, `360×440`, `320×120`, `780×560`, `8 px` margin/gap, `12 px` taskbar clearance, `120 ms` dwell, `300 ms` leave debounce, mid-collapse re-entry, zero-frame-at-rest).
+  - Win32 overlay host helpers in [win/dock_host.rs](../clients/windows/src/win/dock_host.rs) (`WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`, `WDA_EXCLUDEFROMCAPTURE`, tight `SetWindowPos` resizing, and `DockEvent::to_json()` for `PostWebMessageAsJson`).
+  - Self-contained Isle obsidian-glass UI assets in `clients/windows/ui/` ([argus-isle.css](../clients/windows/ui/argus-isle.css), [dock.html](../clients/windows/ui/dock.html), [settings.html](../clients/windows/ui/settings.html)) — zero external CDNs/fonts, zero `setInterval` polling, vault-only API key status flags.
+- **Remaining (next PR / follow-up):**
+  - Embed live WebView2 runtime (`wry` / `webview2-com`) with `DefaultBackgroundColor = 0` and wire `PostWebMessageAsJson` / `WebMessageReceived`.
+  - Modularize `clients/windows/src/win/app.rs` (3,327 lines) into cohesive submodules and connect live events.
+
+Phase 7 (MSI build, optional Authenticode signing, clean-install & human voice acceptance checklist) follows Phase 6.

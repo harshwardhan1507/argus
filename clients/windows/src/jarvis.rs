@@ -84,6 +84,8 @@ pub fn calculate(input: &str) -> Option<String> {
     let clean = strip_prefix_polite(input).to_ascii_lowercase();
     let expression = clean
         .strip_prefix("what is ")
+        .or_else(|| clean.strip_prefix("what's "))
+        .or_else(|| clean.strip_prefix("whats "))
         .or_else(|| clean.strip_prefix("calculate "))
         .or_else(|| clean.strip_prefix("compute "))
         .unwrap_or(&clean);
@@ -94,9 +96,11 @@ pub fn calculate(input: &str) -> Option<String> {
         .replace(" plus ", "+")
         .replace(" minus ", "-")
         .replace(" times ", "*")
+        .replace(" multiplied by ", "*")
         .replace(" divided by ", "/")
         .replace('×', "*")
         .replace('÷', "/");
+    let expression = normalize_number_words(&expression);
     let mut parser = Arithmetic {
         rest: expression.as_str(),
         operation: false,
@@ -110,6 +114,45 @@ pub fn calculate(input: &str) -> Option<String> {
     rounded
         .is_finite()
         .then(|| format!("{}", if rounded == 0.0 { 0.0 } else { rounded }))
+}
+
+fn normalize_number_words(input: &str) -> String {
+    let words = [
+        ("zero", "0"),
+        ("one", "1"),
+        ("two", "2"),
+        ("three", "3"),
+        ("four", "4"),
+        ("five", "5"),
+        ("six", "6"),
+        ("seven", "7"),
+        ("eight", "8"),
+        ("nine", "9"),
+        ("ten", "10"),
+        ("eleven", "11"),
+        ("twelve", "12"),
+        ("thirteen", "13"),
+        ("fourteen", "14"),
+        ("fifteen", "15"),
+        ("sixteen", "16"),
+        ("seventeen", "17"),
+        ("eighteen", "18"),
+        ("nineteen", "19"),
+        ("twenty", "20"),
+    ];
+    let mut out = String::with_capacity(input.len());
+    for part in input.split_inclusive(|c: char| !c.is_ascii_alphabetic()) {
+        let alpha_end = part.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(part.len());
+        let word = &part[..alpha_end];
+        let sep = &part[alpha_end..];
+        if let Some((_, digit)) = words.iter().find(|(w, _)| *w == word) {
+            out.push_str(digit);
+        } else {
+            out.push_str(word);
+        }
+        out.push_str(sep);
+    }
+    out
 }
 
 struct Arithmetic<'a> {
@@ -239,7 +282,19 @@ pub fn match_fast(text: &str) -> Option<FastAction> {
                 verify_titles: vec![],
             });
         }
-        "close window" | "close this window" | "close this" | "band karo" | "window band karo" => {
+        "close window"
+        | "close this window"
+        | "close that window"
+        | "close the window"
+        | "close active window"
+        | "close active"
+        | "close this app"
+        | "close that app"
+        | "close this"
+        | "close that"
+        | "close it"
+        | "band karo"
+        | "window band karo" => {
             return Some(FastAction {
                 label: "Closing window…".into(),
                 subject: "Window".into(),
