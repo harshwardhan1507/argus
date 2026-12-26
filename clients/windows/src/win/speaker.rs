@@ -352,48 +352,89 @@ fn number_to_words(n: u64) -> String {
                 format!("{h} hundred {}", number_to_words(r))
             }
         }
-        1000..=9999 => {
-            let th = ONES[(n / 1000) as usize];
-            let r = n % 1000;
-            if r == 0 {
-                format!("{th} thousand")
+        _ => {
+            let (scale, name) = [
+                (1_000_000_000_000_000_000, "quintillion"),
+                (1_000_000_000_000_000, "quadrillion"),
+                (1_000_000_000_000, "trillion"),
+                (1_000_000_000, "billion"),
+                (1_000_000, "million"),
+                (1_000, "thousand"),
+            ]
+            .into_iter()
+            .find(|(scale, _)| n >= *scale)
+            .unwrap();
+            let whole = number_to_words(n / scale);
+            if n.is_multiple_of(scale) {
+                format!("{whole} {name}")
             } else {
-                format!("{th} thousand {}", number_to_words(r))
+                format!("{whole} {name} {}", number_to_words(n % scale))
             }
         }
-        _ => n.to_string(),
     }
 }
 
-/// Kokoro's `lexicon-gb-en.txt` stores English words ("four", "sixty"), not bare digits
-/// ("4", "64"), so spell out standalone integers before synthesis.
+/// Spell out signs and decimal digits before segmenting sentences. A full
+/// stop after an integer is still punctuation. Keep leading zeros audible.
 fn spell_numbers_for_tts(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 16);
     let mut chars = text.chars().peekable();
     while let Some(ch) = chars.next() {
-        if ch.is_ascii_digit() {
-            let mut digits = String::new();
-            digits.push(ch);
-            while let Some(&next) = chars.peek() {
-                if next.is_ascii_digit() {
-                    digits.push(next);
-                    chars.next();
-                } else {
-                    break;
-                }
-            }
-            if let Ok(n) = digits.parse::<u64>()
-                && n <= 9999
-            {
-                out.push_str(&number_to_words(n));
-            } else {
-                out.push_str(&digits);
-            }
-        } else {
+        if matches!(ch, '-' | '−')
+            && chars.peek().is_some_and(char::is_ascii_digit)
+            && (out.is_empty() || out.ends_with([' ', '(', '\n']))
+        {
+            out.push_str("minus ");
+            continue;
+        }
+        if !ch.is_ascii_digit() {
             out.push(ch);
+            continue;
+        }
+        let mut digits = ch.to_string();
+        while let Some(n) = chars.next_if(char::is_ascii_digit) {
+            digits.push(n);
+        }
+        if let Ok(n) = digits.parse::<u64>()
+            && (!digits.starts_with('0') || digits.len() == 1)
+        {
+            out.push_str(&number_to_words(n));
+        } else {
+            out.push_str(
+                &digits
+                    .bytes()
+                    .map(|b| number_to_words((b - b'0') as u64))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            );
+        }
+        if chars.peek() == Some(&'.') && chars.clone().nth(1).is_some_and(|c| c.is_ascii_digit()) {
+            chars.next();
+            out.push_str(" point");
+            while let Some(digit) = chars.next_if(char::is_ascii_digit) {
+                out.push(' ');
+                out.push_str(&number_to_words(digit as u64 - '0' as u64));
+            }
+        }
+        if chars.next_if_eq(&'%').is_some() {
+            out.push_str(" percent");
         }
     }
     out
+}
+
+#[test]
+fn kokoro_numbers_keep_their_sign_point_and_sentence_boundary() {
+    assert_eq!(spell_numbers_for_tts("4. 64."), "four. sixty four.");
+    assert_eq!(
+        spell_numbers_for_tts("Answer: -2.05."),
+        "Answer: minus two point zero five."
+    );
+    assert_eq!(
+        spell_numbers_for_tts("12500 and 0.3%"),
+        "twelve thousand five hundred and zero point three percent"
+    );
+    assert_eq!(spell_numbers_for_tts("007"), "zero zero seven");
 }
 
 fn kokoro(model: &sherpa::Synthesizer, request: &Speech, start: Instant) -> Result<(), String> {

@@ -62,7 +62,7 @@ use crate::jarvis::{self, ActionKind};
 use crate::motion::{BezierTrajectory, MotionMetrics, Point2, window_ack_point};
 use crate::router;
 use crate::settings_ui::{self, SettingsServer, UiAction, UiSnapshot};
-use crate::win::{self, voice};
+use crate::win::{self, desktop, voice};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -85,6 +85,7 @@ const WM_FAST_EVENT: u32 = WM_APP + 4;
 const WM_DOCK_ACTION: u32 = WM_APP + 5;
 
 const ID_STATUS: i32 = 104;
+const ID_COUNTDOWN: i32 = 105;
 const ID_NOW: i32 = 201;
 const ID_CANCEL: i32 = 202;
 const ID_TRAY_TALK: usize = 301;
@@ -103,6 +104,15 @@ const KEY: COLORREF = COLORREF(0x00FF00FF); // magenta: transparent in overlay/i
 
 /// Background fast-action events tagged with `req_id` so stale updates are dropped.
 enum FastEvent {
+    Target {
+        req_id: u64,
+        target: desktop::Target,
+        kind: ActionKind,
+    },
+    Answer {
+        req_id: u64,
+        result: Result<String, String>,
+    },
     State {
         req_id: u64,
         state: AgentState,
@@ -162,6 +172,7 @@ struct Ui {
     talking: Option<Talk>,
     request_cancel: Arc<AtomicBool>,
     escape_stops: u64,
+    escape_presses: u64,
     voice_event: Value,
     streaming: super::streaming::StreamWorker,
     voice_test: VoiceTest,
@@ -171,11 +182,13 @@ struct Ui {
     voice_pointer: voice::Pointer,
     active_req: u64,
     front: Option<isize>,
+    session: desktop::Session,
+    queue: VecDeque<String>,
     voice: mpsc::SyncSender<super::speaker::Speech>,
     speech_cancel: Arc<AtomicBool>,
     playback: Arc<std::sync::Mutex<()>>,
     post: Arc<dyn Fn(ToUi) + Send + Sync>,
-    pending: Option<(Sender<bool>, Instant, String)>,
+    pending: Option<(Sender<bool>, Instant)>,
     point: Option<([f64; 2], String)>,
     arrow_text: String,
     arrow_tone: ArrowTone,
@@ -226,11 +239,14 @@ fn load_settings() -> Settings {
         .unwrap_or_default()
 }
 
-fn save_settings(s: &Settings) {
-    if let Some(p) = settings_path() {
-        let _ = p.parent().map(std::fs::create_dir_all);
-        let _ = std::fs::write(p, s.format());
-    }
+fn save_settings(s: &Settings) -> Result<(), String> {
+    let p = settings_path().ok_or("Could not locate the ARGUS settings folder")?;
+    let folder = p.parent().ok_or("Invalid settings path")?;
+    std::fs::create_dir_all(folder).map_err(|_| "Could not create the ARGUS settings folder")?;
+    let temp = p.with_extension("txt.tmp");
+    std::fs::write(&temp, s.format())
+        .and_then(|_| std::fs::rename(&temp, &p))
+        .map_err(|_| "Could not save app.txt. Check folder permissions and available space.".into())
 }
 
 fn append_telemetry(ui: &mut Ui) {
@@ -383,7 +399,7 @@ fn sync_server(ui: &mut Ui) {
         ArrowTone::Error => win::dock_host::DockAccent::Danger,
     };
     let level = mic_level();
-    win::dock_host::set_dock_accent(accent);
+    win::dock_host::set_dock_accent(accent, &ui.settings.isle_theme, ui.settings.smoke_opacity);
     win::dock_host::set_dock_mic_level(level);
     let status = ui.status.clone();
     let state = ui.fsm.state().as_str().to_string();
@@ -393,6 +409,13 @@ fn sync_server(ui: &mut Ui) {
     let history = ui.history.clone();
     let telemetry_json = telemetry_with_motion(ui);
     let mut voice = ui.voice_event.clone();
+    voice["dock"] = json!(match ui.arrow_tone {
+        ArrowTone::Idle => "idle",
+        ArrowTone::Listening => "listening",
+        ArrowTone::Thinking => "working",
+        ArrowTone::Error => "error",
+    });
+    voice["queued"] = json!(ui.queue.len());
     if let Some((remaining, timeout)) = ui.fsm.deadline(Instant::now()) {
         voice["timeout"] = json!(timeout);
         voice["remaining_ms"] = json!(remaining.as_millis() as u64);
@@ -422,7 +445,13 @@ fn push_log(ui: &mut Ui, line: String) {
     sync_server(ui);
 }
 
-fn set_status(ui: &mut Ui, text: &str, tone: ArrowTone, _show_ms: Option<u32>) {
+fn set_status(ui: &mut Ui, text: &str, tone: ArrowTone, show_ms: Option<u32>) {
+    unsafe {
+        let _ = KillTimer(Some(ui.main), TIMER_ARROW_HIDE);
+        if let Some(ms) = show_ms {
+            SetTimer(Some(ui.main), TIMER_ARROW_HIDE, ms, None);
+        }
+    }
     ui.status = text.to_string();
     ui.arrow_text = text.to_string();
     ui.arrow_tone = tone;
@@ -512,6 +541,26 @@ pub(super) fn kill_on_close_job() -> Result<HANDLE, String> {
     }
 }
 
+pub(super) fn fallback_model(model: &str) -> String {
+    // Keep local/demo providers isolated. Only opt the NVIDIA route into the
+    // default cross-provider fallback. An explicit empty value disables it.
+    if !model.starts_with("nvidia:") {
+        return String::new();
+    }
+    std::env::var("FREEFALL_FALLBACK_PROVIDER")
+        .unwrap_or_else(|_| app::DEFAULT_FALLBACK_MODEL.into())
+        .trim()
+        .to_owned()
+}
+
+pub(super) fn configure_key(cmd: &mut Command, model: &str) {
+    if let Some(env) = app::key_env(model)
+        && let Some(key) = read_key(env)
+    {
+        cmd.env(env, key.trim());
+    }
+}
+
 fn ensure_brain(model: &str, port: u16) -> Result<Brain, String> {
     if brain_up(port) {
         return Err(format!(
@@ -536,10 +585,13 @@ fn ensure_brain(model: &str, port: u16) -> Result<Brain, String> {
             "https://generativelanguage.googleapis.com/v1beta",
         );
     }
-    if let Some(env) = app::key_env(model)
-        && let Some(key) = read_key(env)
-    {
-        cmd.env(env, key);
+    configure_key(&mut cmd, model);
+    let fallback = fallback_model(model);
+    // Keep the child's permitted routes identical to the consent disclosure.
+    // In particular, never inherit a hosted fallback into a local-only model.
+    cmd.env("FREEFALL_FALLBACK_PROVIDER", &fallback);
+    if !fallback.is_empty() {
+        configure_key(&mut cmd, &fallback);
     }
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let job = kill_on_close_job()?;
@@ -561,7 +613,7 @@ fn ensure_brain(model: &str, port: u16) -> Result<Brain, String> {
     use std::os::windows::io::AsRawHandle;
     unsafe { AssignProcessToJobObject(job, HANDLE(brain.child.as_raw_handle())) }
         .map_err(|e| format!("brain job: {e}"))?;
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + super::text_qa::TTFT;
     while Instant::now() < deadline {
         if brain_up(port) {
             return Ok(brain);
@@ -571,7 +623,7 @@ fn ensure_brain(model: &str, port: u16) -> Result<Brain, String> {
         }
         std::thread::sleep(Duration::from_millis(200));
     }
-    Err("The brain did not start within 30 s.".into())
+    Err("The brain did not start within 7 s.".into())
 }
 
 fn brain_port(primary: bool) -> Result<u16, String> {
@@ -655,11 +707,12 @@ mod target_tests {
 
     #[test]
     fn resolve_target_prefers_private_then_front_then_errors_or_none() {
-        let mut s = Settings::default();
-        s.mode = Mode::Background;
-
         // Explicit Private app wins even when a foreground window is present.
-        s.private = " notepad ".into();
+        let mut s = Settings {
+            mode: Mode::Background,
+            private: " notepad ".into(),
+            ..Settings::default()
+        };
         let got = resolve_target_with(
             &s,
             Some(42),
@@ -760,8 +813,8 @@ fn worker(rx: Receiver<ToWorker>, ui: impl Fn(ToUi) + Clone + Send + Sync + 'sta
     let mut client: Option<Client<WsTransport>> = None;
     let mut client_model = String::new();
     let mut active: Option<(u64, Arc<AtomicBool>)> = None;
-    let mut fallback = None;
-    let mut retry = None;
+    let mut provider_deadline: Option<super::text_qa::DesktopDeadline> = None;
+    let mut warmup = false;
     let scope = std::rc::Rc::new(RefCell::new((0, Arc::new(AtomicBool::new(false)))));
     let mut bound = None;
     let mut task_id: Option<Value> = None;
@@ -850,10 +903,18 @@ fn worker(rx: Receiver<ToWorker>, ui: impl Fn(ToUi) + Clone + Send + Sync + 'sta
                 "ARGUS will stream your microphone to Google Gemini Live for this voice turn. No screen frames are sent, and this mode cannot post desktop input. Stop ends the stream. Continue?".to_string(),
             )
         } else {
-            (
-                disclosure::recipients(&created, &disclosure::env_base_url),
-                app::disclosure(&disclosure::line(&created, &disclosure::env_base_url)),
-            )
+            let mut recipients = disclosure::recipients(&created, &disclosure::env_base_url);
+            let mut info = disclosure::line(&created, &disclosure::env_base_url);
+            let fallback = fallback_model(model);
+            if !fallback.is_empty()
+                && fallback != model
+                && let Some(name) = disclosure::recipient(&fallback, &disclosure::env_base_url)
+                && !recipients.contains(&name)
+            {
+                info.push_str(&format!("\nIf the primary fails before responding, {name} may receive the same text and screen as the fallback."));
+                recipients.push(name);
+            }
+            (recipients, app::disclosure(&info))
         };
         let ask = ui.clone();
         let cancelled = cancel.clone();
@@ -898,8 +959,8 @@ fn worker(rx: Receiver<ToWorker>, ui: impl Fn(ToUi) + Clone + Send + Sync + 'sta
             }
             active = None;
         }
-        let msg = if retry.is_some() {
-            retry.take()
+        let msg = if std::mem::take(&mut warmup) {
+            Some(ToWorker::Warmup)
         } else if active.is_some() {
             match rx.try_recv() {
                 Ok(msg) => Some(msg),
@@ -911,6 +972,19 @@ fn worker(rx: Receiver<ToWorker>, ui: impl Fn(ToUi) + Clone + Send + Sync + 'sta
                 Ok(msg) => Some(msg),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     monitor.discard_pending();
+                    // Only restart a child we own, never adopt an unrelated
+                    // listener or replay a task which may have changed the UI.
+                    if brains.get_mut(&settings.model).is_some_and(Brain::exited) {
+                        client = None;
+                        brains.remove(&settings.model);
+                        match ensure_brain(&settings.model, app::BRAIN_PORT) {
+                            Ok(child) => {
+                                brains.insert(settings.model.clone(), child);
+                                ui(ToUi::Line("The local brain stopped and was restarted.".into()));
+                            }
+                            Err(error) => ui(ToUi::Line(format!("The local brain stopped. {error}"))),
+                        }
+                    }
                     continue;
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -919,10 +993,14 @@ fn worker(rx: Receiver<ToWorker>, ui: impl Fn(ToUi) + Clone + Send + Sync + 'sta
         match msg {
             Some(ToWorker::Quit) => break,
             Some(ToWorker::Warmup) => {
-                if brains.get_mut(&settings.model).is_none_or(Brain::exited)
-                    && let Ok(started) = ensure_brain(&settings.model, app::BRAIN_PORT)
-                {
-                    brains.insert(settings.model.clone(), started);
+                if brains.get_mut(&settings.model).is_none_or(Brain::exited) {
+                    brains.remove(&settings.model);
+                    match ensure_brain(&settings.model, app::BRAIN_PORT) {
+                        Ok(started) => {
+                            brains.insert(settings.model.clone(), started);
+                        }
+                        Err(error) => ui(ToUi::Line(format!("Could not start the local brain. {error}"))),
+                    }
                 }
             }
             Some(ToWorker::Target(h)) => front = h,
@@ -931,7 +1009,6 @@ fn worker(rx: Receiver<ToWorker>, ui: impl Fn(ToUi) + Clone + Send + Sync + 'sta
                 text,
                 pointer,
                 cancel,
-                model_override,
             }) => {
                 if active.take().is_some()
                     && let Some(mut c) = client.take()
@@ -942,18 +1019,10 @@ fn worker(rx: Receiver<ToWorker>, ui: impl Fn(ToUi) + Clone + Send + Sync + 'sta
                 if cancel.load(Ordering::Acquire) {
                     continue;
                 }
-                let route = router::remote(&text, &settings.model, &settings.fast_model);
-                fallback = route
-                    .fallback
-                    .filter(|_| model_override.is_none())
-                    .map(|model| ToWorker::Task {
-                        id,
-                        text: text.clone(),
-                        pointer,
-                        cancel: cancel.clone(),
-                        model_override: Some(model.to_string()),
-                    });
-                let model = model_override.as_deref().unwrap_or(route.model);
+                // Python owns pre-content fallback. Never replay a desktop
+                // request in a second session after the first may have acted.
+                let route = router::remote_with_images(&text, &settings.model, &settings.fast_model, true);
+                let model = route.model;
                 let result = (|| {
                     let target = resolve_target(&settings, front)?;
                     let binding = target.as_ref().map(|(binding, _)| *binding);
@@ -980,6 +1049,9 @@ fn worker(rx: Receiver<ToWorker>, ui: impl Fn(ToUi) + Clone + Send + Sync + 'sta
                         client_model = model.to_string();
                         active = Some((id, cancel));
                         last_frame = Instant::now();
+                        provider_deadline = (model.starts_with("nvidia:") || model.starts_with("groq:")).then(|| {
+                            super::text_qa::DesktopDeadline::new(last_frame, !fallback_model(model).is_empty())
+                        });
                         update(id, RequestUpdate::Stage("request_submitted"));
                     }
                     Ok(None) => {}
@@ -991,7 +1063,7 @@ fn worker(rx: Receiver<ToWorker>, ui: impl Fn(ToUi) + Clone + Send + Sync + 'sta
                 // desktop session containing screen frames or queued commands.
                 client = None;
                 active = None;
-                fallback = None;
+                provider_deadline = None;
                 let result = (|| {
                     let model = settings.live_model.as_str();
                     if cancel.load(Ordering::Acquire) || !router::gemini_spec(model, "gemini-live") {
@@ -1036,6 +1108,9 @@ fn worker(rx: Receiver<ToWorker>, ui: impl Fn(ToUi) + Clone + Send + Sync + 'sta
                 settings = next;
                 client = None;
                 active = None;
+                if !brains.contains_key(&settings.model) {
+                    warmup = true;
+                }
             }
             None => {}
         }
@@ -1048,24 +1123,22 @@ fn worker(rx: Receiver<ToWorker>, ui: impl Fn(ToUi) + Clone + Send + Sync + 'sta
         }
         let id = *id;
         let result = c.poll_user().and_then(|_| c.pump(Duration::from_millis(50)));
-        if matches!(
-            &result,
-            Ok(Some(
-                BrainEvent::Commands(_) | BrainEvent::Say(_) | BrainEvent::ConfirmRequest(_)
-            ))
-        ) {
-            fallback = None;
-        }
-        if matches!(&result, Ok(Some(BrainEvent::Error(e))) if matches!(e.code.as_str(), "error" | "timeout"))
-            && !c.stopped()
-            && !cancel.load(Ordering::Acquire)
-            && let Some(task) = fallback.take()
+        let stage = match &result {
+            Ok(Some(BrainEvent::Label(l))) => l.detail.as_deref().unwrap_or(""),
+            Ok(Some(BrainEvent::Commands(_) | BrainEvent::Say(_) | BrainEvent::ConfirmRequest(_))) => "provider_first",
+            _ => "",
+        };
+        if let Some(guard) = &mut provider_deadline
+            && let Err(error) = guard.observe(stage, Instant::now())
         {
+            c.release_input();
             client = None;
             active = None;
-            retry = Some(task);
-            update(id, RequestUpdate::Stage("provider_fallback"));
+            update(id, RequestUpdate::Failed(error.into()));
             continue;
+        }
+        if stage == "provider_fallback" {
+            update(id, RequestUpdate::Stage("provider_fallback"));
         }
         let end = match result {
             _ if c.stopped() => Some(RequestUpdate::Failed(
@@ -1154,11 +1227,15 @@ fn enqueue_speech(ui: &mut Ui, text: String, test: bool) {
 }
 
 fn note_front(ui: &mut Ui) {
-    let h = unsafe { GetForegroundWindow() };
-    let own = [ui.main, ui.arrow, ui.confirm, ui.overlay];
-    if !h.0.is_null() && !own.contains(&h) && unsafe { GetAncestor(h, GA_ROOTOWNER) } != ui.main {
-        ui.front = Some(h.0 as isize);
+    if let Some(front) = desktop::Target::front() {
+        ui.session.remember(front, false);
     }
+    ui.front = ui
+        .session
+        .last_active_hwnd
+        .as_ref()
+        .filter(|t| t.live())
+        .map(|t| t.hwnd);
 }
 
 fn talk_keys_held() -> bool {
@@ -1183,8 +1260,14 @@ fn begin_request(ui: &mut Ui, source: &str, command: &str, state: AgentState, la
     ui.request_cancel = Arc::new(AtomicBool::new(false));
     ui.speech_cancel = Arc::new(AtomicBool::new(false));
     ui.escape_stops = win::monitor::escape_stops();
+    ui.escape_presses = win::monitor::escape_presses();
     ui.active_req = ui.fsm.begin(source, command, state, Some(label));
-    set_status(ui, label, ArrowTone::Thinking, None);
+    let tone = if state == AgentState::Initializing && ui.voice_test == VoiceTest::Wake {
+        ArrowTone::Idle
+    } else {
+        ArrowTone::Thinking
+    };
+    set_status(ui, label, tone, None);
     ui.active_req
 }
 
@@ -1194,15 +1277,19 @@ fn abort_request(ui: &mut Ui) {
     answer_confirm(ui, false);
     ui.speech_cancel.store(true, Ordering::Release);
     ui.speech_pending = 0;
+    ui.voice_event["playing"] = json!(false);
+    ui.voice_event["microphone_active"] = json!(false);
+    set_mic_level(0.0);
     ui.arrow_traj = None;
 }
 
 fn fail_request(ui: &mut Ui, error: String) {
+    ui.queue.clear();
     abort_request(ui);
     ui.fsm.transition(ui.active_req, AgentState::Failed, Some(&error));
     diagnostic_event(ui, json!({"event":"error", "message":error}));
-    push_log(ui, format!("Error: {error}"));
     set_status(ui, &error, ArrowTone::Error, Some(3600));
+    push_log(ui, format!("Error: {error}"));
 }
 
 fn complete_request(ui: &mut Ui, label: &str) {
@@ -1213,7 +1300,7 @@ fn complete_request(ui: &mut Ui, label: &str) {
 
 fn toggle_talk(ui: &mut Ui) {
     ui.auto_paused = false;
-    if ui.voice_test == VoiceTest::Wake && ui.talking.is_some() {
+    if matches!(ui.voice_test, VoiceTest::Wake | VoiceTest::HandsFree) && ui.talking.is_some() {
         start_voice(ui, VoiceTest::Command, false);
     } else if ui.talking.is_some() {
         finish_talk(ui);
@@ -1246,6 +1333,7 @@ fn start_voice(ui: &mut Ui, test: VoiceTest, manual: bool) {
             },
         )
     };
+    ui.voice_test = test;
     let id = begin_request(
         ui,
         if test == VoiceTest::Command || background {
@@ -1258,7 +1346,6 @@ fn start_voice(ui: &mut Ui, test: VoiceTest, manual: bool) {
         label,
     );
     ui.voice_event = json!({"request_id": id, "requested_provider": ui.settings.stt});
-    ui.voice_test = test;
     if test == VoiceTest::Provider {
         ui.fsm
             .set_deadline(Duration::from_secs(60), "Speech engine readiness check timed out");
@@ -1380,6 +1467,10 @@ fn start_voice(ui: &mut Ui, test: VoiceTest, manual: bool) {
                 }
                 _ => {}
             }
+            if !heard && test != VoiceTest::Wake {
+                report(json!({"event":"listen_idle"}));
+                return Ok(());
+            }
             if let Some(stream) = stream {
                 // A streaming hypothesis is never allowed to dispatch an action.
                 if heard || test == VoiceTest::Wake {
@@ -1398,6 +1489,10 @@ fn start_voice(ui: &mut Ui, test: VoiceTest, manual: bool) {
                             report(
                                 json!({"event":"transcript","text":text,"stop":stop,"final_stt_ms":started.elapsed().as_millis() as u64}),
                             );
+                            return Ok(());
+                        }
+                        Ok(_) => {
+                            report(json!({"event":"listen_idle"}));
                             return Ok(());
                         }
                         result => {
@@ -1431,8 +1526,14 @@ fn start_voice(ui: &mut Ui, test: VoiceTest, manual: bool) {
     });
     if uses_microphone {
         diagnostic_event(ui, json!({"event":"microphone_initializing"}));
-        set_status(ui, label, ArrowTone::Listening, None);
-        if !ui.settings.visual.reduced_motion {
+        let standby = test == VoiceTest::Wake;
+        set_status(
+            ui,
+            label,
+            if standby { ArrowTone::Idle } else { ArrowTone::Listening },
+            None,
+        );
+        if !standby && !ui.settings.visual.reduced_motion {
             unsafe {
                 SetTimer(Some(ui.main), TIMER_WAVE, 60, None);
             }
@@ -1496,7 +1597,11 @@ fn diagnostic_event(ui: &mut Ui, event: Value) {
             _ => {}
         }
         if kind == "audio_level" {
-            set_mic_level(event["rms"].as_f64().unwrap_or(0.0) as f32);
+            set_mic_level(if ui.voice_test == VoiceTest::Wake {
+                0.0
+            } else {
+                event["rms"].as_f64().unwrap_or(0.0) as f32
+            });
             // The watchdog refreshes the panel even with reduced motion enabled.
             return;
         }
@@ -1583,6 +1688,10 @@ fn voice_update(ui: &mut Ui, event: Value) {
                 note_front(ui);
             }
             let text = event["text"].as_str().unwrap_or("");
+            if crate::voice_capture::empty_transcript(text) {
+                complete_request(ui, "Ready");
+                return;
+            }
             ui.fsm.set_command(ui.active_req, text);
             push_log(ui, format!("Heard: {text}"));
             if ui.voice_test == VoiceTest::Recognition {
@@ -1590,7 +1699,7 @@ fn voice_update(ui: &mut Ui, event: Value) {
             } else if event["stop"].as_bool().unwrap_or(false) {
                 stop_request(ui);
             } else if ui.settings.control_enabled {
-                route_request(ui, text.to_string(), ui.voice_pointer);
+                route_request(ui, text.to_string(), ui.voice_pointer, true);
             } else {
                 fail_request(ui, "Screen & App Control is off. Enable it in Permissions.".into());
             }
@@ -1998,35 +2107,6 @@ fn render_arrow_at(ui: &Ui, pos: (f64, f64)) {
     }
 }
 
-fn show_arrow(ui: &mut Ui, auto_hide_ms: Option<u32>) {
-    let mut cur = POINT::default();
-    unsafe {
-        let _ = GetCursorPos(&mut cur);
-    }
-    let pos = Point2::new(cur.x as f64 + 24.0, cur.y as f64 + 12.0);
-    ui.arrow_pos = pos;
-    ui.arrow_vel = Point2::new(0.0, 0.0);
-    ui.arrow_traj = None;
-    render_arrow_at(ui, (pos.x, pos.y));
-    unsafe {
-        let _ = KillTimer(Some(ui.main), TIMER_ARROW_HIDE);
-        let _ = KillTimer(Some(ui.main), TIMER_ARROW_ANIM);
-        let _ = ShowWindow(ui.arrow, SW_SHOWNOACTIVATE);
-        let _ = SetWindowPos(
-            ui.arrow,
-            Some(HWND_TOPMOST),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        );
-        if let Some(ms) = auto_hide_ms {
-            SetTimer(Some(ui.main), TIMER_ARROW_HIDE, ms, None);
-        }
-    }
-}
-
 /// Smoothly glide the cursor along a Cubic Bézier trajectory with ease-in-out
 /// and velocity continuity on retargeting (zero hardcoded downward bias!).
 fn glide_arrow_to(ui: &mut Ui, tx: f64, ty: f64, label: &str, tone: ArrowTone, hide_after_ms: u32) {
@@ -2114,6 +2194,9 @@ fn hide_arrow(ui: &Ui) {
 
 fn apply_settings(ui: &mut Ui, mut s: Settings, key: String) {
     if s.drive_allowed && !ui.settings.drive_allowed {
+        if ui.fsm.state().is_active() || ui.speech_pending > 0 {
+            stop_request(ui);
+        }
         let ok = message_box(
             ui.main,
             "Drive mode uses your real mouse and keyboard. Touching them takes over, and Esc twice stops everything. Allow it?",
@@ -2161,8 +2244,13 @@ fn apply_settings(ui: &mut Ui, mut s: Settings, key: String) {
         || s.mode != ui.settings.mode
         || s.private != ui.settings.private
     {
+        ui.queue.clear();
         if ui.fsm.state().is_active() {
             stop_request(ui);
+        }
+        if s.private != ui.settings.private || s.mode != ui.settings.mode {
+            ui.session = desktop::Session::default();
+            ui.front = None;
         }
     }
     let changed_worker_settings = s.model != ui.settings.model
@@ -2176,7 +2264,11 @@ fn apply_settings(ui: &mut Ui, mut s: Settings, key: String) {
         ui.auto_paused = false;
         ui.listen_after = Instant::now();
     }
-    save_settings(&s);
+    if let Err(error) = save_settings(&s) {
+        push_log(ui, error.clone());
+        set_status(ui, &error, ArrowTone::Error, Some(3000));
+        return;
+    }
     ui.settings = s.clone();
     if changed_worker_settings {
         let _ = ui.worker.send(ToWorker::Reconfigure(s));
@@ -2195,76 +2287,117 @@ fn post_fast(hwnd_raw: isize, tx: &Sender<FastEvent>, ev: FastEvent) {
 
 /// Execute a deterministic Jarvis action with real UIA/Win32 grounding and
 /// closed-loop post-action verification off the UI thread.
-fn run_fast_action(
-    req_id: u64,
-    action: jarvis::FastAction,
-    front: Option<isize>,
-    hwnd_raw: isize,
-    tx: Sender<FastEvent>,
-    cancel: Arc<AtomicBool>,
-) {
+fn run_fast_action(ui: &mut Ui, action: jarvis::FastAction) {
+    let req_id = ui.active_req;
+    let hwnd_raw = ui.main.0 as isize;
+    let tx = ui.fast_tx.clone();
+    let cancel = ui.request_cancel.clone();
+    let mode = ui.settings.mode;
+    let target = match action.kind {
+        ActionKind::CloseActive
+        | ActionKind::NewTab
+        | ActionKind::CloseTab
+        | ActionKind::Write
+        | ActionKind::MinimizeActive
+        | ActionKind::MaximizeActive
+        | ActionKind::RestoreActive
+        | ActionKind::SwitchWindow => ui.session.select(&action),
+        _ => None,
+    };
+    // Bind before asking. A change of foreground during the prompt must
+    // never redirect an approved close to a different app.
+    let approval = if let Some(t) = &target
+        && (matches!(action.kind, ActionKind::CloseActive | ActionKind::CloseTab)
+            || action.kind == ActionKind::Write && jarvis::literal_needs_approval(&action.target))
+    {
+        let (reply, answer) = mpsc::channel();
+        let summary = if action.kind == ActionKind::Write {
+            "Type potentially sensitive text into the selected Notepad document?".into()
+        } else if action.kind == ActionKind::CloseTab {
+            format!(
+                "Close the active {} tab? Closing the last tab can close the window.",
+                t.exe
+            )
+        } else {
+            format!("Close the {} window? Unsaved work may be affected.", t.exe)
+        };
+        ui.fsm
+            .set_deadline(Duration::from_secs(18), "Action confirmation expired");
+        show_confirm(ui, summary, 15.0, reply);
+        Some(answer)
+    } else {
+        None
+    };
     std::thread::spawn(move || {
         let _ = win::init();
         let exes: Vec<&str> = action.verify_exes.clone();
         let titles: Vec<&str> = action.verify_titles.clone();
 
         match action.kind {
-            ActionKind::MinimizeActive | ActionKind::MaximizeActive | ActionKind::CloseActive => {
+            ActionKind::MinimizeActive
+            | ActionKind::MaximizeActive
+            | ActionKind::RestoreActive
+            | ActionKind::CloseActive
+            | ActionKind::NewTab
+            | ActionKind::CloseTab
+            | ActionKind::Write
+            | ActionKind::SwitchWindow => {
+                let result = (|| {
+                    let t = target.ok_or("No unambiguous app window is available. Select the intended app first.")?;
+                    if let Some(answer) = approval
+                        && !wait_for_reply(&answer, &cancel, Duration::from_secs(16))
+                    {
+                        return Ok(if action.kind == ActionKind::Write {
+                            "Typing cancelled"
+                        } else {
+                            "Close cancelled"
+                        }
+                        .into());
+                    }
+                    post_fast(
+                        hwnd_raw,
+                        &tx,
+                        FastEvent::State {
+                            req_id,
+                            state: AgentState::Executing,
+                            label: action.label.clone(),
+                            tone: ArrowTone::Thinking,
+                        },
+                    );
+                    let label = desktop::perform(&t, &action, mode, &cancel)?;
+                    post_fast(
+                        hwnd_raw,
+                        &tx,
+                        FastEvent::Target {
+                            req_id,
+                            target: t,
+                            kind: action.kind,
+                        },
+                    );
+                    Ok::<String, String>(label)
+                })();
+                let (state, tone, label) = match result {
+                    Ok(label) => (AgentState::Completed, ArrowTone::Idle, label),
+                    Err(error) => (AgentState::Failed, ArrowTone::Error, error),
+                };
                 post_fast(
                     hwnd_raw,
                     &tx,
-                    FastEvent::State {
+                    FastEvent::Finish {
                         req_id,
-                        state: AgentState::Executing,
-                        label: action.label.clone(),
-                        tone: ArrowTone::Thinking,
+                        state,
+                        tone,
+                        log: label.clone(),
+                        label,
+                        hide_after_ms: 1800,
                     },
                 );
-                let target_hwnd = front.unwrap_or(0);
-                if cancel.load(Ordering::Acquire) {
-                    return;
-                }
-                match win::ground::perform_window_action(&action.kind, target_hwnd) {
-                    Ok(g) => {
-                        let done_label = match action.kind {
-                            ActionKind::MinimizeActive => "Minimized window",
-                            ActionKind::MaximizeActive => "Maximized window",
-                            ActionKind::CloseActive => "Closed window",
-                            _ => "Done",
-                        };
-                        post_fast(
-                            hwnd_raw,
-                            &tx,
-                            FastEvent::MoveToWindow {
-                                req_id,
-                                bounds: g.bounds,
-                                label: done_label.into(),
-                                tone: ArrowTone::Idle,
-                                final_state: AgentState::Completed,
-                                hide_after_ms: 1400,
-                                log: format!("Done: {done_label} ({})", g.title),
-                            },
-                        );
-                    }
-                    Err(e) => post_fast(
-                        hwnd_raw,
-                        &tx,
-                        FastEvent::Finish {
-                            req_id,
-                            state: AgentState::Failed,
-                            label: e.clone(),
-                            tone: ArrowTone::Error,
-                            hide_after_ms: 2800,
-                            log: format!("Error: {e}"),
-                        },
-                    ),
-                }
             }
-            ActionKind::SetVolume(_)
+            ActionKind::AdjustVolume(_)
+            | ActionKind::SetVolume(_)
             | ActionKind::Mute(_)
             | ActionKind::Media(_)
-            | ActionKind::Screenshot
-            | ActionKind::SwitchWindow => {
+            | ActionKind::Screenshot => {
                 post_fast(
                     hwnd_raw,
                     &tx,
@@ -2279,9 +2412,7 @@ fn run_fast_action(
                     return;
                 }
                 let result = match action.kind {
-                    ActionKind::Screenshot | ActionKind::SwitchWindow => {
-                        win::ground::desktop_action(&action.kind, || cancel.load(Ordering::Acquire))
-                    }
+                    ActionKind::Screenshot => win::ground::screenshot(|| cancel.load(Ordering::Acquire)),
                     _ => win::ground::perform_audio_action(&action.kind),
                 };
                 let (state, tone, label) = match result {
@@ -2301,13 +2432,12 @@ fn run_fast_action(
                     },
                 );
             }
-            ActionKind::Launch | ActionKind::OpenUrl => {
-                // Phase 1: Observe existing windows & try real UIA taskbar lookup (no fake coords!).
+            ActionKind::Launch | ActionKind::OpenUrl | ActionKind::SearchFiles { .. } => {
+                // Snapshot matching windows before launching.
                 let before: Vec<isize> = win::ground::matching_windows(&exes, &titles)
                     .into_iter()
                     .map(|w| w.hwnd)
                     .collect();
-                let taskbar_hint = win::ground::locate_taskbar_button(&titles);
 
                 // Phase 2: Execute via Windows Shell (and cancel any prior thinking state).
                 post_fast(
@@ -2366,7 +2496,48 @@ fn run_fast_action(
                         tone: ArrowTone::Thinking,
                     },
                 );
-                if let Some(win_found) = win::ground::verify_window(&before, &exes, &titles, Duration::from_secs(6)) {
+                if let Some(win_found) =
+                    win::ground::verify_window(&before, &exes, &titles, Duration::from_secs(5), || {
+                        cancel.load(Ordering::Acquire)
+                    })
+                {
+                    let launched = desktop::Target::at(win_found.hwnd);
+                    if matches!(action.kind, ActionKind::SearchFiles { .. }) {
+                        let result = launched
+                            .as_ref()
+                            .filter(|t| !before.contains(&t.hwnd))
+                            .ok_or_else(|| "Explorer did not create a new search window".to_string())
+                            .and_then(|t| desktop::search_files(t, &action.target, &cancel));
+                        if let Err(label) = result {
+                            post_fast(
+                                hwnd_raw,
+                                &tx,
+                                FastEvent::Finish {
+                                    req_id,
+                                    state: AgentState::Failed,
+                                    tone: ArrowTone::Error,
+                                    hide_after_ms: 3000,
+                                    log: label.clone(),
+                                    label,
+                                },
+                            );
+                            return;
+                        }
+                    }
+                    if let Some(t) = launched {
+                        if mode == Mode::Drive {
+                            let _ = t.activate(&cancel);
+                        }
+                        post_fast(
+                            hwnd_raw,
+                            &tx,
+                            FastEvent::Target {
+                                req_id,
+                                target: t,
+                                kind: action.kind,
+                            },
+                        );
+                    }
                     let msg = if win_found.is_profile_picker {
                         format!("{} profile picker open", action.subject)
                     } else {
@@ -2387,7 +2558,10 @@ fn run_fast_action(
                     );
                 } else {
                     let label = format!("{} launched, but window verification timed out", action.subject);
-                    if let Some(tb) = taskbar_hint {
+                    if cancel.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if let Some(tb) = win::ground::locate_taskbar_button(&titles) {
                         post_fast(
                             hwnd_raw,
                             &tx,
@@ -2427,6 +2601,23 @@ fn drain_fast_events(ui: &mut Ui) {
             continue;
         }
         match ev {
+            FastEvent::Target { req_id, target, kind } => {
+                if req_id == ui.active_req {
+                    ui.session.after_action(target, &kind);
+                    ui.front = ui.session.last_active_hwnd.as_ref().map(|t| t.hwnd);
+                }
+            }
+            FastEvent::Answer { req_id, result } => {
+                if req_id == ui.active_req && !ui.request_cancel.load(Ordering::Acquire) {
+                    match result {
+                        Ok(answer) => {
+                            request_event(ui, ToUi::Say(answer.clone()));
+                            complete_request(ui, &answer);
+                        }
+                        Err(error) => fail_request(ui, error),
+                    }
+                }
+            }
             FastEvent::State {
                 req_id,
                 state,
@@ -2451,7 +2642,11 @@ fn drain_fast_events(ui: &mut Ui) {
                 if !ui.fsm.transition(req_id, final_state, Some(&label)) {
                     continue;
                 }
+                if final_state == AgentState::Failed {
+                    ui.queue.clear();
+                }
                 diagnostic_event(ui, json!({"event":final_state.as_str(),"result":label,"message":log}));
+                set_status(ui, &label, tone, Some(hide_after_ms));
                 push_log(ui, log);
                 show_target_highlight(ui, bounds, hide_after_ms);
                 if ui.settings.visual.sound_effects && final_state == AgentState::Completed {
@@ -2477,6 +2672,12 @@ fn drain_fast_events(ui: &mut Ui) {
                 if !ui.fsm.transition(req_id, state, Some(&label)) {
                     continue;
                 }
+                if state == AgentState::Failed
+                    || matches!(label.as_str(), "Close cancelled" | "Typing cancelled")
+                    || label.starts_with("Notepad is waiting")
+                {
+                    ui.queue.clear();
+                }
                 diagnostic_event(ui, json!({"event":state.as_str(), "result":label, "message":log}));
                 set_status(ui, &label, tone, Some(hide_after_ms));
                 push_log(ui, log);
@@ -2487,6 +2688,7 @@ fn drain_fast_events(ui: &mut Ui) {
 
 fn stop_request(ui: &mut Ui) {
     ui.auto_paused = true;
+    ui.queue.clear();
     abort_request(ui);
     let _ = ui.worker.send(ToWorker::Stop);
     diagnostic_event(ui, json!({"event":"cancelled"}));
@@ -2495,27 +2697,36 @@ fn stop_request(ui: &mut Ui) {
     set_status(ui, "Interrupted", ArrowTone::Idle, Some(1500));
 }
 
-fn route_request(ui: &mut Ui, text: String, pointer: voice::Pointer) {
-    if let Some(answer) = jarvis::calculate(&text) {
-        let spoken = format!("The answer is {answer}.");
+fn route_request(ui: &mut Ui, text: String, pointer: voice::Pointer, spoken: bool) {
+    if !text.chars().any(char::is_alphanumeric) {
+        complete_request(ui, "Ready");
+        return;
+    }
+    if let Some(command) = jarvis::listening_command(&text) {
+        lifecycle(ui, command);
+        if command == jarvis::ListeningCommand::Silence && ui.fsm.state() == AgentState::Transcribing {
+            complete_request(ui, "Speech stopped");
+        }
+        return;
+    }
+    if let Some(spoken) = jarvis::arithmetic_reply(&text, spoken) {
         request_event(ui, ToUi::Say(spoken.clone()));
         complete_request(ui, &spoken);
         return;
     }
     if matches!(ui.settings.mode, Mode::Background | Mode::Drive)
         && ui.settings.private.trim().is_empty()
-        && let Some(action) = jarvis::match_fast(&text)
+        && let Some(action) = (spoken && ui.session.last_opened_app.as_deref() == Some("notepad"))
+            .then(|| jarvis::spoken_digits(&text))
+            .flatten()
+            .filter(|_| {
+                ui.session
+                    .last_active_hwnd
+                    .as_ref()
+                    .is_some_and(|t| t.exe == "notepad" && desktop::Target::front().as_ref() == Some(t))
+            })
+            .or_else(|| jarvis::match_fast(&text))
     {
-        if action.kind == ActionKind::CloseActive
-            && message_box(
-                ui.main,
-                "Close the active window? Unsaved work may be affected.",
-                MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2,
-            ) != IDOK
-        {
-            complete_request(ui, "Window close cancelled");
-            return;
-        }
         diagnostic_event(
             ui,
             json!({"event":"intent_recognized", "intent":format!("{:?}", action.kind)}),
@@ -2523,121 +2734,29 @@ fn route_request(ui: &mut Ui, text: String, pointer: voice::Pointer) {
         let label = format!("Finding {}…", action.subject);
         ui.fsm.transition(ui.active_req, AgentState::Locating, Some(&label));
         set_status(ui, &label, ArrowTone::Thinking, None);
-        run_fast_action(
-            ui.active_req,
-            action,
-            ui.front,
-            ui.main.0 as isize,
-            ui.fast_tx.clone(),
-            ui.request_cancel.clone(),
-        );
+        run_fast_action(ui, action);
         return;
     }
-    if crate::router::is_text_only_qa(&text) {
+    if crate::router::is_text_only_qa(&text) && !ui.settings.model.starts_with("fake:") {
         diagnostic_event(ui, json!({"event":"intent_recognized","intent":"TextOnlyQA"}));
         ui.fsm
             .transition(ui.active_req, AgentState::Reasoning, Some("Thinking…"));
+        ui.fsm
+            .set_deadline(super::text_qa::TOTAL, "Text Q&A exceeded 25 seconds");
         set_status(ui, "Thinking…", ArrowTone::Thinking, None);
         let req_id = ui.active_req;
         let main_raw = ui.main.0 as isize;
         let fast_tx = ui.fast_tx.clone();
-        let post = ui.post.clone();
         let cancel = ui.request_cancel.clone();
-        let model = ui.settings.fast_model.clone();
-        let fallback_env = std::env::var("FREEFALL_FALLBACK_PROVIDER")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .unwrap_or_else(|| crate::app::DEFAULT_FALLBACK_MODEL.to_string());
+        let model = if ui.settings.fast_model.is_empty() {
+            ui.settings.model.clone()
+        } else {
+            ui.settings.fast_model.clone()
+        };
         std::thread::spawn(move || {
-            let exe = std::env::current_exe().unwrap_or_default();
-            let bundled = crate::brain::bundled_python(&exe);
-            let env = |k: &str| std::env::var(k).ok();
-            let exists = |p: &std::path::Path| p.is_file();
-            let py = crate::doctor::find_python(bundled, &exe, &env, &exists)
-                .map(|(p, _)| p)
-                .unwrap_or_else(|| std::path::PathBuf::from("python"));
-            let script = r#"
-import asyncio, sys
-from freefall.config import Config
-from freefall.providers import get_provider
-from freefall.providers.base import Message
-
-async def main():
-    spec = sys.argv[1]
-    fb = sys.argv[2]
-    q = sys.argv[3]
-    cfg = Config(fallback_provider=fb, ttft_timeout_s=7.0)
-    p = get_provider(spec, cfg)
-    msgs = [
-        Message("system", "Answer concisely in 1 short sentence suitable for voice output. No markdown."),
-        Message("user", q),
-    ]
-    out = []
-    async for ch in p.stream(msgs, max_tokens=200):
-        out.append(ch)
-    print("".join(out).strip())
-
-asyncio.run(main())
-"#;
-            let mut cmd = std::process::Command::new(&py);
-            cmd.args(["-I", "-B", "-c", script, &model, &fallback_env, &text]);
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-            }
-            let output = cmd.output();
-            if cancel.load(Ordering::Acquire) {
-                return;
-            }
-            let event = match output {
-                Ok(out) if out.status.success() => {
-                    let ans = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                    if ans.is_empty() {
-                        FastEvent::Finish {
-                            req_id,
-                            state: AgentState::Failed,
-                            label: "No answer returned".into(),
-                            tone: ArrowTone::Error,
-                            hide_after_ms: 2600,
-                            log: "Text Q&A returned empty response".into(),
-                        }
-                    } else {
-                        (post)(ToUi::Say(ans.clone()));
-                        FastEvent::Finish {
-                            req_id,
-                            state: AgentState::Completed,
-                            label: ans.clone(),
-                            tone: ArrowTone::Idle,
-                            hide_after_ms: 3200,
-                            log: ans,
-                        }
-                    }
-                }
-                Ok(out) => {
-                    let err = String::from_utf8_lossy(&out.stderr);
-                    let short = err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("API error");
-                    FastEvent::Finish {
-                        req_id,
-                        state: AgentState::Failed,
-                        label: short.chars().take(60).collect(),
-                        tone: ArrowTone::Error,
-                        hide_after_ms: 3200,
-                        log: format!("Error: {short}"),
-                    }
-                }
-                Err(e) => FastEvent::Finish {
-                    req_id,
-                    state: AgentState::Failed,
-                    label: "Python unavailable".into(),
-                    tone: ArrowTone::Error,
-                    hide_after_ms: 2600,
-                    log: format!("Error: {e}"),
-                },
-            };
-            let _ = fast_tx.send(event);
-            unsafe {
-                let _ = PostMessageW(Some(HWND(main_raw as *mut _)), WM_FAST_EVENT, WPARAM(0), LPARAM(0));
+            let result = super::text_qa::answer(&model, &text, &cancel);
+            if !cancel.load(Ordering::Acquire) {
+                post_fast(main_raw, &fast_tx, FastEvent::Answer { req_id, result });
             }
         });
         return;
@@ -2646,7 +2765,34 @@ asyncio.run(main())
     ui.fsm
         .transition(ui.active_req, AgentState::Reasoning, Some("Preparing brain request…"));
     ui.fsm
-        .set_deadline(Duration::from_secs(50), "Brain request startup timed out");
+        .set_deadline(super::text_qa::TOTAL, "Brain request startup timed out");
+    // Only desktop follow-ups need local context. Keep raw titles, document
+    // text, URLs, and past prompts out of the model and out of telemetry.
+    let text = if ui.settings.private.is_empty() && router::needs_desktop_context(&text) {
+        let turns = ui
+            .fsm
+            .records()
+            .iter()
+            .rev()
+            .filter(|r| !r.command.trim().is_empty())
+            .take(5)
+            .map(|r| router::turn_summary(&r.command, r.outcome))
+            .collect::<Vec<_>>();
+        let foreground = ui
+            .session
+            .last_active_hwnd
+            .as_ref()
+            .filter(|t| t.live())
+            .map(|t| t.description());
+        router::desktop_request(
+            &text,
+            foreground.as_deref(),
+            ui.session.last_opened_app.as_deref(),
+            &turns,
+        )
+    } else {
+        text
+    };
     let _ = ui.worker.send(ToWorker::Target(ui.front));
     if ui
         .worker
@@ -2655,7 +2801,6 @@ asyncio.run(main())
             text,
             pointer,
             cancel: ui.request_cancel.clone(),
-            model_override: None,
         })
         .is_err()
     {
@@ -2665,21 +2810,76 @@ asyncio.run(main())
     set_status(ui, "Preparing brain request…", ArrowTone::Thinking, None);
 }
 
+fn lifecycle(ui: &mut Ui, command: jarvis::ListeningCommand) {
+    use jarvis::ListeningCommand::*;
+    match command {
+        Listen => {
+            ui.auto_paused = false;
+            start_voice(ui, VoiceTest::Command, false);
+        }
+        Silence => {
+            ui.speech_cancel.store(true, Ordering::Release);
+            ui.speech_pending = 0;
+            ui.voice_event["playing"] = json!(false);
+            if ui.fsm.state() == AgentState::Speaking {
+                complete_request(ui, "Speech stopped");
+            } else if !ui.fsm.state().is_active() {
+                set_status(ui, "Speech stopped", ArrowTone::Idle, Some(900));
+            } else {
+                sync_server(ui);
+            }
+        }
+        Stop | Sleep => {
+            stop_request(ui);
+            if command == Sleep {
+                set_status(ui, "Listening paused", ArrowTone::Idle, Some(1200));
+            }
+        }
+    }
+}
+
+fn run_queued(ui: &mut Ui) {
+    if !ui.settings.control_enabled || ui.speech_pending > 0 {
+        return;
+    }
+    if ui.fsm.state().is_active()
+        && !(ui.talking.is_some() && matches!(ui.voice_test, VoiceTest::Wake | VoiceTest::HandsFree))
+    {
+        return;
+    }
+    if let Some(text) = ui.queue.pop_front() {
+        note_front(ui);
+        let id = begin_request(ui, "text", &text, AgentState::Reasoning, "Preparing request…");
+        ui.voice_event = json!({"request_id":id});
+        draw_ink(ui, app::Ink::Clear);
+        push_log(ui, format!("> {text}"));
+        route_request(ui, text, None, false);
+    }
+}
+
 fn drain_actions(ui: &mut Ui) {
     while let Ok(action) = ui.actions.try_recv() {
         match action {
             UiAction::Save { settings, key } => apply_settings(ui, settings, key),
             UiAction::Task(text) => {
+                if let Some(command) = jarvis::listening_command(&text) {
+                    lifecycle(ui, command);
+                    continue;
+                }
                 if !ui.settings.control_enabled {
                     push_log(ui, "Screen & App Control is off. Enable it in Permissions.".into());
                     set_status(ui, "Control is off", ArrowTone::Error, Some(2600));
                     continue;
                 }
-                note_front(ui);
-                begin_request(ui, "text", &text, AgentState::Reasoning, "Preparing request…");
-                draw_ink(ui, app::Ink::Clear);
-                push_log(ui, format!("> {text}"));
-                route_request(ui, text, None);
+                if ui.queue.len() >= 16 {
+                    push_log(
+                        ui,
+                        "Command queue full. Wait for the current request or press Stop.".into(),
+                    );
+                    continue;
+                }
+                ui.queue.push_back(text);
+                run_queued(ui);
             }
             UiAction::ToggleTalk => toggle_talk(ui),
             UiAction::LiveTalk => {
@@ -2707,6 +2907,15 @@ fn drain_actions(ui: &mut Ui) {
                 }
             }
             UiAction::Stop => stop_request(ui),
+            UiAction::ClearHistory => {
+                stop_request(ui);
+                ui.history.clear();
+                ui.fsm.clear_records();
+                ui.voice_event = json!({});
+                ui.front = None;
+                ui.session = desktop::Session::default();
+                set_status(ui, "History cleared", ArrowTone::Idle, Some(1200));
+            }
             UiAction::VoiceTest(test) => match test.as_str() {
                 "devices" => refresh_inputs(ui.post.clone()),
                 "mic" => start_voice(ui, VoiceTest::Microphone, true),
@@ -2746,12 +2955,9 @@ fn request_event(ui: &mut Ui, event: ToUi) {
         ToUi::Consent { text, reply } => {
             ui.fsm
                 .set_deadline(Duration::from_secs(305), "Brain sharing consent expired");
-            let accepted = message_box(ui.main, &text, MB_OKCANCEL | MB_ICONINFORMATION | MB_DEFBUTTON2) == IDOK;
-            let _ = reply.send(accepted);
-            if ui.fsm.state().is_active() {
-                ui.fsm
-                    .set_deadline(Duration::from_secs(20), "Brain IPC submission timed out");
-            }
+            // A modal MessageBox holds Ui borrowed. That prevents the watchdog
+            // and the emergency stop from running in its nested message loop.
+            show_confirm(ui, text, 300.0, reply);
         }
         ToUi::Confirm {
             summary,
@@ -2822,16 +3028,18 @@ fn drain_worker(ui: &mut Ui) {
                     match stage {
                         "brain_starting" => ui
                             .fsm
-                            .set_deadline(Duration::from_secs(35), "Brain subprocess startup timed out"),
+                            .set_deadline(super::text_qa::TOTAL, "Brain subprocess startup timed out"),
                         "connecting" => ui
                             .fsm
                             .set_deadline(Duration::from_secs(15), "Brain IPC handshake timed out"),
                         "request_submitted" => {
                             ui.fsm.transition(id, AgentState::Reasoning, None);
+                            ui.fsm
+                                .set_deadline(super::text_qa::TOTAL, "Brain request exceeded 25 seconds");
                             set_status(ui, "Thinking…", ArrowTone::Thinking, None);
                         }
                         "provider_fallback" => {
-                            set_status(ui, "Trying the primary provider…", ArrowTone::Thinking, None);
+                            set_status(ui, "Trying the fallback provider…", ArrowTone::Thinking, None);
                         }
                         "live_starting" => {
                             ui.fsm
@@ -2876,8 +3084,8 @@ fn message_box(owner: HWND, text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_R
 }
 
 fn answer_confirm(ui: &mut Ui, approved: bool) {
-    if let Some((reply, _, _)) = ui.pending.take() {
-        let _ = reply.send(approved);
+    if let Some((reply, until)) = ui.pending.take() {
+        let _ = reply.send(approved && Instant::now() < until && !ui.request_cancel.load(Ordering::Acquire));
     }
     unsafe {
         let _ = KillTimer(Some(ui.main), TIMER_COUNTDOWN);
@@ -2886,19 +3094,28 @@ fn answer_confirm(ui: &mut Ui, approved: bool) {
 }
 
 fn countdown_tick(ui: &mut Ui) {
-    let Some((_, until, summary)) = &ui.pending else { return };
+    let Some((_, until)) = &ui.pending else { return };
     let left = until.saturating_duration_since(Instant::now()).as_secs_f64();
     if left <= 0.0 {
         return answer_confirm(ui, false);
     }
-    set_text(ui.confirm, ID_STATUS, &app::countdown_text(summary, left));
+    set_text(
+        ui.confirm,
+        ID_COUNTDOWN,
+        &format!("Cancels in {} s", left.ceil() as u64),
+    );
 }
 
 fn show_confirm(ui: &mut Ui, summary: String, seconds: f64, reply: Sender<bool>) {
-    if let Some((old, _, _)) = ui.pending.take() {
+    if let Some((old, _)) = ui.pending.take() {
         let _ = old.send(false);
     }
-    ui.pending = Some((reply, Instant::now() + Duration::from_secs_f64(seconds), summary));
+    set_text(
+        ui.confirm,
+        ID_STATUS,
+        &summary.replace("\r\n", "\n").replace('\n', "\r\n"),
+    );
+    ui.pending = Some((reply, Instant::now() + Duration::from_secs_f64(seconds)));
     countdown_tick(ui);
     unsafe {
         let _ = ShowWindow(ui.confirm, SW_SHOWNOACTIVATE);
@@ -2957,6 +3174,7 @@ extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
     match msg {
         WM_WAKE => {
             with_ui(drain_worker);
+            with_ui(run_queued);
             LRESULT(0)
         }
         WM_UI_ACTION => {
@@ -2965,6 +3183,7 @@ extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
         }
         WM_FAST_EVENT => {
             with_ui(drain_fast_events);
+            with_ui(run_queued);
             LRESULT(0)
         }
         WM_DOCK_ACTION => {
@@ -3008,10 +3227,13 @@ extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 TIMER_TALK => with_ui(talk_poll),
                 TIMER_COUNTDOWN => with_ui(countdown_tick),
                 TIMER_ARROW_HIDE => with_ui(|ui| {
-                    if ui.talking.is_none() && ui.arrow_traj.is_none() {
+                    unsafe {
+                        let _ = KillTimer(Some(ui.main), TIMER_ARROW_HIDE);
+                    }
+                    if ui.talking.is_none() && ui.arrow_traj.is_none() && !ui.fsm.state().is_active() {
                         ui.fsm.settle_idle();
                         hide_arrow(ui);
-                        sync_server(ui);
+                        set_status(ui, "Ready", ArrowTone::Idle, None);
                     }
                 }),
                 TIMER_ARROW_ANIM => with_ui(arrow_anim_tick),
@@ -3033,16 +3255,22 @@ extern "system" fn main_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 }),
                 TIMER_WATCHDOG => with_ui(|ui| {
                     let stops = win::monitor::escape_stops();
+                    let presses = win::monitor::escape_presses();
                     if stops != ui.escape_stops {
                         ui.escape_stops = stops;
-                        if ui.fsm.state().is_active() || ui.speech_pending > 0 {
-                            stop_request(ui);
-                        }
+                        // A Drive typing guard may already have reported an error
+                        // after the first Esc. Double Esc still disarms hands-free.
+                        stop_request(ui);
+                    } else if presses != ui.escape_presses && ui.speech_pending > 0 {
+                        lifecycle(ui, jarvis::ListeningCommand::Silence);
                     }
+                    ui.escape_presses = presses;
                     if let Some(msg) = ui.fsm.check_timeout(Instant::now()) {
                         fail_request(ui, msg);
                     } else if ui.fsm.state().is_active() {
                         sync_server(ui);
+                    } else if !ui.queue.is_empty() {
+                        run_queued(ui);
                     } else if ui.settings.voice_enabled
                         && !ui.auto_paused
                         && ui.speech_pending == 0
@@ -3095,7 +3323,9 @@ extern "system" fn confirm_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
     match msg {
         WM_COMMAND => {
             let id = (wp.0 & 0xFFFF) as i32;
-            with_ui(|ui| answer_confirm(ui, id == ID_NOW));
+            if matches!(id, ID_NOW | ID_CANCEL) && lp.0 != 0 && (wp.0 >> 16) == 0 {
+                with_ui(|ui| answer_confirm(ui, id == ID_NOW));
+            }
             LRESULT(0)
         }
         WM_CLOSE => {
@@ -3404,7 +3634,7 @@ fn run_inner() -> Result<(), String> {
         w!("FreefallConfirm"),
         "ARGUS asks first",
         WS_POPUP | WS_CAPTION | WS_BORDER,
-        [40, 40, 500, 136],
+        [40, 40, 510, 245],
         Some(main),
         false,
     )?;
@@ -3412,15 +3642,29 @@ fn run_inner() -> Result<(), String> {
     unsafe {
         let _ = CreateWindowExW(
             Default::default(),
+            w!("EDIT"),
+            w!(""),
+            WS_CHILD | WS_VISIBLE | WS_VSCROLL | WINDOW_STYLE((ES_READONLY | ES_MULTILINE) as u32),
+            16,
+            14,
+            470,
+            135,
+            Some(confirm),
+            Some(HMENU(ID_STATUS as usize as *mut _)),
+            None,
+            None,
+        );
+        let _ = CreateWindowExW(
+            Default::default(),
             w!("STATIC"),
             w!(""),
             WS_CHILD | WS_VISIBLE,
             16,
-            14,
-            460,
-            46,
+            170,
+            240,
+            28,
             Some(confirm),
-            Some(HMENU(ID_STATUS as usize as *mut _)),
+            Some(HMENU(ID_COUNTDOWN as usize as *mut _)),
             None,
             None,
         );
@@ -3430,7 +3674,7 @@ fn run_inner() -> Result<(), String> {
             w!("Cancel"),
             WINDOW_STYLE(BS_PUSHBUTTON as u32) | WS_CHILD | WS_VISIBLE | WS_TABSTOP,
             280,
-            66,
+            162,
             96,
             32,
             Some(confirm),
@@ -3441,10 +3685,10 @@ fn run_inner() -> Result<(), String> {
         let _ = CreateWindowExW(
             Default::default(),
             w!("BUTTON"),
-            w!("Now"),
+            w!("Allow"),
             WINDOW_STYLE(BS_PUSHBUTTON as u32) | WS_CHILD | WS_VISIBLE | WS_TABSTOP,
             386,
-            66,
+            162,
             96,
             32,
             Some(confirm),
@@ -3562,6 +3806,7 @@ fn run_inner() -> Result<(), String> {
             talking: None,
             request_cancel: Arc::new(AtomicBool::new(false)),
             escape_stops: win::monitor::escape_stops(),
+            escape_presses: win::monitor::escape_presses(),
             voice_event: json!({}),
             streaming,
             voice_test: VoiceTest::Command,
@@ -3571,6 +3816,8 @@ fn run_inner() -> Result<(), String> {
             voice_pointer: None,
             active_req: 0,
             front: None,
+            session: desktop::Session::default(),
+            queue: VecDeque::new(),
             voice: voice_tx,
             speech_cancel: Arc::new(AtomicBool::new(false)),
             playback: Arc::new(std::sync::Mutex::new(())),
@@ -3599,11 +3846,12 @@ fn run_inner() -> Result<(), String> {
     });
     // Create and show the native Isle obsidian-glass right-edge floating dock
     // (`28×28` orb → `48×240` hover pill, excluded from screen captures).
-    let _ = win::dock_host::create_dock_window(main, WM_DOCK_ACTION);
+    win::dock_host::create_dock_window(main, WM_DOCK_ACTION)?;
+    with_ui(sync_server);
 
     // Watchdog timer guarantees the UI can never stay stuck in Thinking/Reasoning.
     unsafe {
-        SetTimer(Some(main), TIMER_WATCHDOG, 250, None);
+        SetTimer(Some(main), TIMER_WATCHDOG, 50, None);
     }
 
     unsafe {

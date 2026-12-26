@@ -18,7 +18,9 @@ use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 use windows::core::{GUID, HSTRING};
 
 use crate::app::{self, Settings};
-use crate::voice_capture::{Endpoint, INITIAL_SILENCE_S, MAX_CAPTURE_S, RATE, RumbleFilter, Vad};
+use crate::voice_capture::{
+    Endpoint, INITIAL_SILENCE_S, MAX_CAPTURE_S, PASSIVE_CYCLE_S, RATE, RumbleFilter, Vad, speech_like,
+};
 
 pub(super) type Pointer = Option<[f64; 2]>;
 pub(super) type Reporter<'a> = dyn Fn(Value) + Send + Sync + 'a;
@@ -204,11 +206,10 @@ pub(super) fn record(
                 let rms = (sum_sq / (bytes / 2) as f64).sqrt();
                 let was_heard = vad.heard;
                 peak_rms = peak_rms.max(rms);
-                if automatic
-                    && (!background || waiting_for_command)
-                    && stream.as_ref().is_some_and(|stream| stream.heard_speech())
-                {
+                if automatic && !wake_only && stream.as_ref().is_some_and(|stream| stream.heard_speech()) {
                     vad.recognizer_heard(peak_rms);
+                    // Slowly forget early loud speech so a quieter tail can continue.
+                    peak_rms *= 0.94_f64.powf((bytes / 2) as f64 / f64::from(RATE));
                 }
                 endpoint = vad.observe(rms, (bytes / 2) as u32);
                 if let Some(stream) = stream.as_deref_mut() {
@@ -234,7 +235,11 @@ pub(super) fn record(
             }
             let end = if release.is_some() {
                 Some("manual")
-            } else if automatic && endpoint == Endpoint::SpeechEnded {
+            } else if automatic
+                && !wake_only
+                && (endpoint == Endpoint::SpeechEnded
+                    || stream.as_ref().is_some_and(|s| s.stable_for(settings.endpoint_ms)))
+            {
                 Some("end_of_speech")
             } else if pcm.len() >= max_bytes || started.elapsed() >= Duration::from_secs(MAX_CAPTURE_S) {
                 Some("capture_limit")
@@ -246,10 +251,15 @@ pub(super) fn record(
                     json!({"event":"recording_ended", "reason":reason, "frames":pcm.len() / 2,
                     "peak":peak, "clipping":peak >= 32767.0 / 32768.0, "speech":vad.heard}),
                 );
+                if reason == "capture_limit" && background {
+                    report(json!({"event":"listen_idle"}));
+                    return Ok(None);
+                }
                 if reason == "capture_limit" {
                     return Err("Microphone recording reached the 45-second limit. Try a shorter request.".into());
                 }
-                return Ok(Some((pcm, release.unwrap_or_else(pointer), vad.heard)));
+                let heard = vad.heard && speech_like(&pcm);
+                return Ok(Some((pcm, release.unwrap_or_else(pointer), heard)));
             }
             if last_packet.elapsed() >= Duration::from_secs(3) {
                 return Err(
@@ -257,13 +267,24 @@ pub(super) fn record(
                         .into(),
                 );
             }
-            let idle_seconds = if waiting_for_command { 8 } else { INITIAL_SILENCE_S };
-            if automatic && !vad.heard && started.elapsed() >= Duration::from_secs(idle_seconds) {
-                if background {
-                    report(json!({"event":"listen_idle"}));
-                    return Ok(None);
-                }
-                return Err("No speech detected in 30 seconds. Try higher sensitivity or manual endpointing.".into());
+            let idle_seconds = if waiting_for_command {
+                8
+            } else if background {
+                PASSIVE_CYCLE_S
+            } else {
+                INITIAL_SILENCE_S
+            };
+            if automatic
+                && !wake_only
+                && started.elapsed() >= Duration::from_secs(idle_seconds)
+                && (!vad.heard || stream.as_ref().is_some_and(|s| !s.heard_speech()))
+            {
+                report(json!({"event":"listen_idle"}));
+                return Ok(None);
+            }
+            if wake_only && started.elapsed() >= Duration::from_secs(PASSIVE_CYCLE_S) {
+                report(json!({"event":"listen_idle"}));
+                return Ok(None);
             }
         }
     }

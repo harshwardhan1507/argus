@@ -27,7 +27,7 @@ from ..commands import (
 from ..elements import _clean_text
 from ..platforms import resolve_platform
 from ..act.keys import normalize_key
-from ..safety.gate import MODIFIER_KEYS, SafetyGate, _unside
+from ..safety.gate import MODIFIER_KEYS, TEXT_VERBS, SafetyGate, _unside, secure_field
 from ..tasks.routines import Recording
 
 
@@ -189,7 +189,14 @@ class WireGate(SafetyGate):
             if verdict.reason.startswith("target is ")
             else (verdict.reason if verdict.reason.startswith("the focused element") else "")
         )
-        what = f"{cmd.raw} ({target})" if target else describe_command(cmd)
+        if cmd.verb in TEXT_VERBS and (
+            secure_field(cmd.args.get("element")) or verdict.reason.startswith("always asks: credentials:")
+        ):
+            # Do not echo the proposed credential in the topmost confirmation
+            # window or on the wire before the user decides. Keep the reason.
+            what = "Type hidden text into a protected field"
+        else:
+            what = f"{cmd.raw} ({target})" if target else describe_command(cmd)
         # Credentials, a signature, a payment or a second send: say which, it
         # asks even with confirmations off.
         if verdict.force and verdict.reason != target:

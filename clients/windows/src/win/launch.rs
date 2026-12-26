@@ -30,6 +30,28 @@ enum Target {
 }
 
 pub(crate) fn open_local(action: &FastAction, cancelled: impl Fn() -> bool) -> Result<(), String> {
+    if let ActionKind::SearchFiles { all_drives } = action.kind {
+        if cancelled() {
+            return Err("Request cancelled".into());
+        }
+        // search-ms: is not registered on all Windows builds. Open a new
+        // Explorer window with fixed arguments. Only its UIA search control
+        // receives the query, never a command line, address bar or shell URL.
+        let windows =
+            known_folder(&windows::Win32::UI::Shell::FOLDERID_Windows).ok_or("Cannot locate Windows Explorer")?;
+        std::process::Command::new(windows.join("explorer.exe"))
+            .args([
+                "/n,",
+                if all_drives {
+                    "shell:MyComputerFolder"
+                } else {
+                    "shell:UsersFilesFolder"
+                },
+            ])
+            .spawn()
+            .map_err(|_| "Could not open an Explorer search window")?;
+        return Ok(());
+    }
     let target = resolve_action(action, true, &cancelled)?;
     launch(target, &cancelled).map(|_| ())
 }
@@ -66,7 +88,7 @@ pub(crate) fn open_for_client(
 fn resolve_action(action: &FastAction, direct: bool, cancelled: &dyn Fn() -> bool) -> Result<Target, String> {
     let name = &action.target;
     if action.kind == ActionKind::OpenUrl {
-        if name.starts_with("https://") || name.starts_with("search-ms:query=") {
+        if name.starts_with("https://") {
             return Ok(Target::Protocol(name.clone(), Opened::Url));
         }
         return Err("open_not_found".into());

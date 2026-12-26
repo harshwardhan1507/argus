@@ -4,6 +4,7 @@
 pub mod app;
 pub mod ax;
 pub mod capture;
+mod desktop;
 pub mod dock_host;
 pub mod ground;
 pub mod input;
@@ -11,6 +12,7 @@ pub mod jpeg;
 pub(crate) mod launch;
 pub mod monitor;
 pub mod probe;
+mod text_qa;
 mod voice;
 
 use freefall_client_core::backend::Backends;

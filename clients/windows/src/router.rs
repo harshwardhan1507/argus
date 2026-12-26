@@ -30,6 +30,7 @@ pub(crate) fn fast_model_spec(value: &str) -> bool {
     })
 }
 
+#[cfg(test)]
 pub(crate) fn remote<'a>(text: &str, primary: &'a str, fast: &'a str) -> RemoteRoute<'a> {
     remote_with_images(text, primary, fast, false)
 }
@@ -116,6 +117,58 @@ pub(crate) fn is_text_only_qa(text: &str) -> bool {
         "edge",
     ];
     !words.iter().any(|w| screen_words.contains(w))
+}
+
+pub(crate) fn needs_desktop_context(text: &str) -> bool {
+    text.to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|w| {
+            matches!(
+                w,
+                "it" | "this"
+                    | "that"
+                    | "here"
+                    | "there"
+                    | "again"
+                    | "previous"
+                    | "same"
+                    | "current"
+                    | "window"
+                    | "tab"
+                    | "continue"
+                    | "now"
+            )
+        })
+}
+
+pub(crate) fn turn_summary(text: &str, outcome: &str) -> String {
+    use crate::jarvis;
+    let intent = if let Some(action) = jarvis::match_fast(text) {
+        format!("{:?}", action.kind)
+    } else if jarvis::calculate(text).is_some() {
+        "Arithmetic".into()
+    } else if is_text_only_qa(text) {
+        "Question".into()
+    } else {
+        "Desktop".into()
+    };
+    format!("{intent} ({outcome})")
+}
+
+pub(crate) fn desktop_request(text: &str, foreground: Option<&str>, opened: Option<&str>, turns: &[String]) -> String {
+    let recent = turns
+        .iter()
+        .take(5)
+        .rev()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "{text}\n[Desktop context only. Foreground: {}. Last opened app: {}. Prior turns: {}.]",
+        foreground.unwrap_or("unknown"),
+        opened.unwrap_or("unknown"),
+        recent
+    )
 }
 
 #[cfg(test)]

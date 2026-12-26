@@ -80,7 +80,6 @@ pub enum ToWorker {
         text: String,
         pointer: Option<[f64; 2]>,
         cancel: Arc<AtomicBool>,
-        model_override: Option<String>,
     },
     Live {
         id: u64,
@@ -199,6 +198,7 @@ impl VisualConfig {
     pub fn accent_rgb(&self) -> (u8, u8, u8) {
         let hex = self.accent.trim().trim_start_matches('#');
         if hex.len() == 6
+            && hex.is_ascii()
             && let (Ok(r), Ok(g), Ok(b)) = (
                 u8::from_str_radix(&hex[0..2], 16),
                 u8::from_str_radix(&hex[2..4], 16),
@@ -241,6 +241,8 @@ pub struct Settings {
     pub vad_sensitivity: u32,
     pub reduce_rumble: bool,
     pub endpoint_ms: u32,
+    pub isle_theme: String,
+    pub smoke_opacity: u16,
     /// Visual customization and animation preset.
     pub visual: VisualConfig,
 }
@@ -267,7 +269,9 @@ impl Default for Settings {
             tts_volume: 100,
             vad_sensitivity: 65,
             reduce_rumble: false,
-            endpoint_ms: 550,
+            endpoint_ms: 850,
+            isle_theme: "glass".into(),
+            smoke_opacity: 82,
             visual: VisualConfig::default(),
         }
     }
@@ -276,7 +280,11 @@ impl Default for Settings {
 impl Settings {
     pub fn parse(text: &str) -> Settings {
         let mut s = Settings::default();
-        for (k, v) in text.lines().filter_map(|l| l.split_once('=')) {
+        for (k, v) in text
+            .trim_start_matches('\u{feff}')
+            .lines()
+            .filter_map(|l| l.split_once('='))
+        {
             let v = v.trim();
             match k.trim() {
                 "model" if !v.is_empty() => s.model = v.into(),
@@ -298,7 +306,9 @@ impl Settings {
                 "tts_volume" => s.tts_volume = v.parse::<u16>().unwrap_or(100).min(100),
                 "reduce_rumble" => s.reduce_rumble = v == "true",
                 "vad_sensitivity" => s.vad_sensitivity = v.parse::<u32>().unwrap_or(65).min(100),
-                "endpoint_ms" => s.endpoint_ms = v.parse::<u32>().unwrap_or(550).clamp(250, 3000),
+                "endpoint_ms" => s.endpoint_ms = v.parse::<u32>().unwrap_or(850).clamp(250, 3000),
+                "isle_theme" if matches!(v, "black" | "glass" | "clear") => s.isle_theme = v.into(),
+                "smoke_opacity" => s.smoke_opacity = v.parse::<u16>().unwrap_or(82).clamp(35, 96),
                 "preset" => s.visual.preset = VisualPreset::parse(v),
                 "theme" if matches!(v, "dark" | "light" | "system") => s.visual.theme = v.into(),
                 "accent" if v.starts_with('#') && v.len() == 7 => s.visual.accent = v.into(),
@@ -337,7 +347,7 @@ impl Settings {
 
     pub fn format(&self) -> String {
         format!(
-            "model={}\nfast_model={}\nlive_model={}\nmode={}\ndrive_allowed={}\nvoice_enabled={}\ncontrol_enabled={}\nspeak={}\nprivate={}\nstt={}\ninput_device={}\noutput_device={}\nlisten_mode={}\ntts_engine={}\ntts_voice={}\ntts_speed={}\ntts_volume={}\nvad_sensitivity={}\nreduce_rumble={}\nendpoint_ms={}\npreset={}\ntheme={}\naccent={}\ncursor_scale={:.2}\ncursor_speed={:.2}\nanim_intensity={:.2}\nmotion_trail={}\ntarget_highlight={}\nopacity={:.2}\nsound_effects={}\nreduced_motion={}\n",
+            "model={}\nfast_model={}\nlive_model={}\nmode={}\ndrive_allowed={}\nvoice_enabled={}\ncontrol_enabled={}\nspeak={}\nprivate={}\nstt={}\ninput_device={}\noutput_device={}\nlisten_mode={}\ntts_engine={}\ntts_voice={}\ntts_speed={}\ntts_volume={}\nvad_sensitivity={}\nreduce_rumble={}\nendpoint_ms={}\nisle_theme={}\nsmoke_opacity={}\npreset={}\ntheme={}\naccent={}\ncursor_scale={:.2}\ncursor_speed={:.2}\nanim_intensity={:.2}\nmotion_trail={}\ntarget_highlight={}\nopacity={:.2}\nsound_effects={}\nreduced_motion={}\n",
             self.model,
             self.fast_model,
             self.live_model,
@@ -358,6 +368,8 @@ impl Settings {
             self.vad_sensitivity,
             self.reduce_rumble,
             self.endpoint_ms,
+            self.isle_theme,
+            self.smoke_opacity,
             self.visual.preset.as_str(),
             self.visual.theme,
             self.visual.accent,
@@ -709,10 +721,13 @@ mod tests {
             vad_sensitivity: 65,
             reduce_rumble: true,
             endpoint_ms: 1100,
+            isle_theme: "clear".into(),
+            smoke_opacity: 70,
             visual: VisualConfig::for_preset(VisualPreset::Immersive),
         };
         assert_eq!(Settings::parse(&s.format()), s);
         assert_eq!(Settings::parse(""), Settings::default());
+        assert_eq!(Settings::parse("\u{feff}model=fake:demo\n").model, "fake:demo");
         let sneaky = Settings::parse("mode=drive\ndrive_allowed=false\n");
         assert_eq!(sneaky.mode, Mode::Background, "Drive needs its own consent");
     }

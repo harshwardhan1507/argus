@@ -326,9 +326,17 @@ mod tests {
                 "notepad",
                 "wake",
                 "hindi",
+                "math",
+                "india",
+                "newtab",
+                "close",
+                "write",
+                "go_to_sleep",
+                "fan",
+                "tap",
             ] {
                 let Ok(pcm) = std::fs::read(fixture_dir.join(format!("{name}.pcm"))) else {
-                    assert!(matches!(name, "notepad" | "wake" | "hindi"));
+                    assert!(!matches!(name, "en_open_type" | "en_fast" | "en_stop" | "silence"));
                     continue;
                 };
                 let started = Instant::now();

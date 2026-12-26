@@ -7,21 +7,18 @@
 
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::CLSCTX_INPROC_SERVER;
 use windows::Win32::System::Com::CoCreateInstance;
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, TreeScope_Descendants, UIA_ButtonControlTypeId, UIA_ControlTypePropertyId,
 };
-use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, PostMessageW, SW_MAXIMIZE, SW_MINIMIZE, ShowWindow, WM_CLOSE,
-};
+use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
 use windows::core::w;
 
+use super::desktop::Target;
 use super::probe;
 use crate::jarvis::ActionKind;
-use crate::winlist;
 
 #[derive(Debug, Clone)]
 pub struct GroundedTarget {
@@ -49,18 +46,11 @@ pub fn matching_windows(exes: &[&str], titles: &[&str]) -> Vec<GroundedTarget> {
         if !raw.visible || raw.cloaked || raw.iconic || raw.tool || !is_valid_bounds(raw.bounds) {
             continue;
         }
-        let (owner_pid, _) = winlist::owner(&raw);
-        let exe_lower = probe::image_path(owner_pid)
-            .map(|p| crate::app::app_name(&p).to_lowercase())
-            .unwrap_or_default();
+        let Some(t) = Target::from_raw(&raw) else { continue };
         let title = probe::title(raw.hwnd);
         let title_lower = title.to_lowercase();
-        if title_lower.is_empty() && exe_lower.is_empty() {
-            continue;
-        }
-        let exe_match = !exes.is_empty() && exes.iter().any(|k| exe_lower.contains(k));
-        let title_match = !titles.is_empty() && titles.iter().any(|k| title_lower.contains(k));
-        if exe_match || title_match {
+        if (!exes.is_empty() && t.matches(exes)) || (exes.is_empty() && titles.iter().any(|k| title_lower.contains(k)))
+        {
             let is_profile_picker = looks_like_profile_picker(&title);
             found.push(GroundedTarget {
                 hwnd: raw.hwnd,
@@ -120,78 +110,53 @@ pub fn verify_window(
     exes: &[&str],
     titles: &[&str],
     timeout: Duration,
+    cancelled: impl Fn() -> bool,
 ) -> Option<GroundedTarget> {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
+    let started = Instant::now();
+    let deadline = started + timeout;
+    while Instant::now() < deadline && !cancelled() {
         let now = matching_windows(exes, titles);
         // Prefer a brand-new window that didn't exist before launch.
         if let Some(fresh) = now.iter().find(|w| !before_hwnds.contains(&w.hwnd)) {
             return Some(fresh.clone());
         }
-        // For URLs opened in an existing browser window, match by title keyword.
-        if let Some(titled) = now.iter().find(|w| {
-            let l = w.title.to_lowercase();
-            titles.iter().any(|k| l.contains(k))
-        }) {
-            return Some(titled.clone());
+        // Existing windows must come to the front. Do not announce success
+        // just because an unrelated matching window was already visible.
+        let front = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }.0 as isize;
+        // Notepad can leave its old window in front for several hundred ms
+        // while starting another top-level window. Don't reuse that editor.
+        if (!exes.contains(&"notepad") || started.elapsed() >= Duration::from_millis(1500))
+            && let Some(active) = now.iter().find(|w| w.hwnd == front)
+        {
+            return Some(active.clone());
         }
-        std::thread::sleep(Duration::from_millis(110));
+        std::thread::sleep(Duration::from_millis(35));
     }
-    // Fallback: return topmost matching existing window if any.
-    matching_windows(exes, titles).into_iter().next()
-}
-
-/// Execute a deterministic window action on `hwnd` (minimize, maximize, close).
-pub fn perform_window_action(kind: &ActionKind, hwnd_raw: isize) -> Result<GroundedTarget, String> {
-    let h = HWND(hwnd_raw as *mut _);
-    if h.0.is_null() {
-        return Err("No active window to control.".into());
-    }
-    let bounds = probe::raw_windows()
-        .into_iter()
-        .find(|w| w.hwnd == hwnd_raw)
-        .map(|w| w.bounds)
-        .unwrap_or([100, 100, 900, 700]);
-    let title = probe::title(hwnd_raw);
-    unsafe {
-        match kind {
-            ActionKind::MinimizeActive => {
-                let _ = ShowWindow(h, SW_MINIMIZE);
-            }
-            ActionKind::MaximizeActive => {
-                let _ = ShowWindow(h, SW_MAXIMIZE);
-            }
-            ActionKind::CloseActive => {
-                let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
-            }
-            _ => {}
-        }
-    }
-    Ok(GroundedTarget {
-        hwnd: hwnd_raw,
-        bounds,
-        title,
-        is_profile_picker: false,
-        source: "win32_active",
-    })
+    None
 }
 
 pub(super) fn perform_audio_action(kind: &ActionKind) -> Result<String, String> {
     use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
     use windows::Win32::Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender};
-    use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
     let error = |err| format!("Windows audio control failed ({err})");
     unsafe {
         match kind {
-            ActionKind::SetVolume(_) | ActionKind::Mute(_) => {
+            ActionKind::SetVolume(_) | ActionKind::AdjustVolume(_) | ActionKind::Mute(_) => {
                 let devices: IMMDeviceEnumerator =
                     CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER).map_err(error)?;
                 let device = devices.GetDefaultAudioEndpoint(eRender, eConsole).map_err(error)?;
                 let audio: IAudioEndpointVolume = device.Activate(CLSCTX_INPROC_SERVER, None).map_err(error)?;
-                if let ActionKind::SetVolume(percent) = kind {
+                if matches!(kind, ActionKind::SetVolume(_) | ActionKind::AdjustVolume(_)) {
+                    let desired = match *kind {
+                        ActionKind::SetVolume(percent) => f32::from(percent) / 100.0,
+                        ActionKind::AdjustVolume(delta) => (audio.GetMasterVolumeLevelScalar().map_err(error)?
+                            + f32::from(delta) / 100.0)
+                            .clamp(0.0, 1.0),
+                        _ => unreachable!(),
+                    };
                     audio
-                        .SetMasterVolumeLevelScalar(f32::from(*percent) / 100.0, std::ptr::null())
+                        .SetMasterVolumeLevelScalar(desired, std::ptr::null())
                         .map_err(error)?;
                     let actual = (audio.GetMasterVolumeLevelScalar().map_err(error)? * 100.0).round();
                     Ok(format!("Volume is {actual}%"))
@@ -209,71 +174,38 @@ pub(super) fn perform_audio_action(kind: &ActionKind) -> Result<String, String> 
             }
             ActionKind::Media(command) => {
                 use crate::jarvis::MediaCommand::*;
-                let vk = match command {
-                    PlayPause => VK_MEDIA_PLAY_PAUSE,
-                    Next => VK_MEDIA_NEXT_TRACK,
-                    Previous => VK_MEDIA_PREV_TRACK,
+                use windows::Media::Control::{
+                    GlobalSystemMediaTransportControlsSessionManager as Manager,
+                    GlobalSystemMediaTransportControlsSessionPlaybackStatus as Playback,
                 };
-                let inputs = [KEYEVENTF_EXTENDEDKEY, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP].map(|flags| INPUT {
-                    r#type: INPUT_KEYBOARD,
-                    Anonymous: INPUT_0 {
-                        ki: KEYBDINPUT {
-                            wVk: vk,
-                            dwFlags: flags,
-                            ..Default::default()
-                        },
-                    },
-                });
-                if SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) as usize != inputs.len() {
-                    return Err("Windows did not accept the media key press".into());
+                let manager = Manager::RequestAsync().and_then(|op| op.join()).map_err(error)?;
+                let session = manager
+                    .GetCurrentSession()
+                    .map_err(|_| "No active Windows media session")?;
+                let state = session
+                    .GetPlaybackInfo()
+                    .and_then(|info| info.PlaybackStatus())
+                    .map_err(error)?;
+                let op = match command {
+                    Play if state == Playback::Playing => return Ok("Media already playing".into()),
+                    Pause if state == Playback::Paused => return Ok("Media already paused".into()),
+                    Play => session.TryPlayAsync(),
+                    Pause => session.TryPauseAsync(),
+                    PlayPause => session.TryTogglePlayPauseAsync(),
+                    Next => session.TrySkipNextAsync(),
+                    Previous => session.TrySkipPreviousAsync(),
+                };
+                if !op.and_then(|op| op.join()).map_err(error)? {
+                    return Err("The media player declined this command".into());
                 }
-                Ok("Media key sent".into())
+                Ok("Media command accepted".into())
             }
             _ => Err("Unknown audio action".into()),
         }
     }
 }
 
-pub(super) fn desktop_action(kind: &ActionKind, cancelled: impl Fn() -> bool) -> Result<String, String> {
-    if *kind == ActionKind::SwitchWindow {
-        use windows::Win32::UI::Input::KeyboardAndMouse::*;
-        use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
-
-        let before = unsafe { GetForegroundWindow() };
-        let keys = [
-            (VK_MENU, KEYBD_EVENT_FLAGS(0)),
-            (VK_TAB, KEYBD_EVENT_FLAGS(0)),
-            (VK_TAB, KEYEVENTF_KEYUP),
-            (VK_MENU, KEYEVENTF_KEYUP),
-        ];
-        let inputs = keys.map(|(key, flags)| INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: key,
-                    dwFlags: flags,
-                    ..Default::default()
-                },
-            },
-        });
-        let count = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) } as usize;
-        if count != inputs.len() {
-            if count > 0 {
-                let _ = unsafe { SendInput(&inputs[2..], std::mem::size_of::<INPUT>() as i32) };
-            }
-            return Err("Windows did not accept the window switch".into());
-        }
-        let started = Instant::now();
-        while started.elapsed() < Duration::from_millis(650) && !cancelled() {
-            let actual = unsafe { GetForegroundWindow() };
-            if !actual.0.is_null() && actual != before {
-                return Ok("Switched windows".into());
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        return Err("No other foreground window was detected".into());
-    }
-
+pub(super) fn screenshot(cancelled: impl Fn() -> bool) -> Result<String, String> {
     use freefall_client_core::{backend::Capture, privacy};
     use std::io::Write;
     use windows::Win32::System::Com::CoTaskMemFree;

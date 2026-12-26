@@ -119,6 +119,7 @@ struct LiveDock {
     msg_action: u32,
     machine: DockMachine,
     accent: DockAccent,
+    panel_opacity: f32,
     hovered_icon: Option<usize>,
     /// Fixed vertical center pixel in screen coordinates (never jumps on hover!).
     anchor_center_y: i32,
@@ -609,6 +610,7 @@ fn draw_panel(
     radius: f32,
     border_col: (u8, u8, u8),
     border_a: f32,
+    panel_opacity: f32,
 ) {
     let cx = x0 + pw * 0.5;
     let cy = y0 + ph * 0.5;
@@ -628,7 +630,7 @@ fn draw_panel(
                 continue;
             }
             let cov = (0.5 - dist).clamp(0.0, 1.0);
-            blend_px(buf, w, h, px, py, 12, 12, 16, 0.90 * cov);
+            blend_px(buf, w, h, px, py, 12, 12, 16, panel_opacity * cov);
             if top_grad > 0.01 {
                 blend_px(buf, w, h, px, py, 255, 255, 255, 0.08 * top_grad * cov);
             }
@@ -709,6 +711,7 @@ fn render_dock(d: &mut LiveDock) {
         radius,
         (br, bg, bb),
         ba,
+        d.panel_opacity,
     );
 
     // Draw extending Voice/Activity wing straight out to the left of the pill!
@@ -726,6 +729,7 @@ fn render_dock(d: &mut LiveDock) {
             18.0 * s,
             (br, bg, bb),
             ba,
+            d.panel_opacity,
         );
         // Live reactive waveform bars driven by actual microphone RMS level!
         let bar_alpha = ((wt - 0.25) / 0.6).clamp(0.0, 1.0);
@@ -1051,7 +1055,7 @@ pub fn create_dock_window(parent: HWND, msg_action: u32) -> Result<HWND, String>
         .map_err(|e| format!("CreateWindowExW(ArgusRightDock): {e}"))?
     };
 
-    let _ = apply_capture_exclusion(hwnd, true);
+    apply_capture_exclusion(hwnd, true)?;
 
     let wa = primary_work_area();
     let now = std::time::Instant::now();
@@ -1061,6 +1065,7 @@ pub fn create_dock_window(parent: HWND, msg_action: u32) -> Result<HWND, String>
         msg_action,
         machine: DockMachine::new(DockConfig::default()),
         accent: DockAccent::Idle,
+        panel_opacity: 0.82,
         hovered_icon: None,
         anchor_center_y: (wa.top + wa.bottom) / 2,
         morph: 0.0,
@@ -1119,7 +1124,7 @@ pub fn set_dock_mic_level(level: f32) {
 
 /// Update the state accent color and inline extending waveform wing on the
 /// right-edge dock (zero popups!).
-pub fn set_dock_accent(accent: DockAccent) {
+pub fn set_dock_accent(accent: DockAccent, theme: &str, smoke: u16) {
     LIVE_DOCK.with(|cell| {
         if let Some(d) = cell.borrow_mut().as_mut() {
             let want_wing = if matches!(accent, DockAccent::Listening | DockAccent::Working) {
@@ -1127,7 +1132,13 @@ pub fn set_dock_accent(accent: DockAccent) {
             } else {
                 0.0
             };
-            if d.accent != accent || (d.wing_target - want_wing).abs() > 0.01 {
+            let opacity = match theme {
+                "black" => 1.0,
+                "clear" => 0.35,
+                _ => f32::from(smoke.clamp(35, 96)) / 100.0,
+            };
+            if d.accent != accent || (d.wing_target - want_wing).abs() > 0.01 || d.panel_opacity != opacity {
+                d.panel_opacity = opacity;
                 d.accent = accent;
                 d.wing_target = want_wing;
                 d.last_tick = std::time::Instant::now();
@@ -1203,6 +1214,44 @@ impl DockEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Uses the layered window's own BGRA buffer. Capture exclusion remains
+    /// enabled even during the opt-in Windows desktop tests.
+    #[test]
+    fn native_dock_renders_the_status_colors_and_returns_to_white() {
+        if std::env::var_os("FREEFALL_WINDOWS_E2E").is_none() {
+            return;
+        }
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        let hwnd = create_dock_window(HWND::default(), 0).unwrap();
+        for (accent, expected) in [
+            (DockAccent::Idle, [255u8, 255, 255]),
+            (DockAccent::Listening, [56, 189, 248]),
+            (DockAccent::Working, [167, 139, 250]),
+            (DockAccent::Danger, [239, 68, 68]),
+            (DockAccent::Idle, [255, 255, 255]),
+        ] {
+            set_dock_accent(accent, "smoke", 82);
+            LIVE_DOCK.with(|cell| {
+                let guard = cell.borrow();
+                let d = guard.as_ref().unwrap();
+                let side = (d.pixels.len() as f64 / 4.0).sqrt() as usize;
+                let index = (side / 2 * side + side / 2) * 4;
+                let pixel = &d.pixels[index..index + 4];
+                let actual = [pixel[2], pixel[1], pixel[0]];
+                assert!(pixel[3] >= 250);
+                // The white/colored dot is composited over the smoked panel.
+                assert!(
+                    actual.iter().zip(expected).all(|(x, y)| x.abs_diff(y) <= 12),
+                    "{accent:?} {actual:?}"
+                );
+            });
+        }
+        LIVE_DOCK.with(|cell| cell.borrow_mut().take());
+        // SAFETY: our test thread created this window and owns its lifetime.
+        unsafe { DestroyWindow(hwnd).unwrap() };
+    }
 
     #[test]
     fn dock_style_flags_include_topmost_toolwindow_noactivate_and_popup() {

@@ -653,6 +653,7 @@ def test_login_flow_asks_with_confirmations_off(monkeypatch):
             for expected in ('type "hunter2"', "press return"):
                 q = await until(ws, "confirm.request")
                 assert "always asks: credentials" in q["summary"] and "password field" in q["summary"], q
+                assert "hunter2" not in q["summary"]
                 await send(ws, "confirm.reply", confirm_id=q["confirm_id"], approved=True)
                 c = (await until(ws, "computer.commands"))["cmds"][0]
                 assert c["line"] == expected and c.get("confirmed") is True, c
@@ -995,6 +996,7 @@ def test_rust_type_into_the_password_row_asks(monkeypatch, platform, approve):
             work = asyncio.create_task(s.call("act", lines=['type #1 "hunter2"']))
             q = await until(ws, "confirm.request")
             assert "always asks: credentials" in q["summary"], q
+            assert "hunter2" not in q["summary"] and "hidden text" in q["summary"]
             await send(ws, "confirm.reply", confirm_id=q["confirm_id"], approved=approve)
             if approve:
                 c = (await until(ws, "computer.commands"))["cmds"][0]

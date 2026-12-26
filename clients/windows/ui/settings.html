@@ -14,11 +14,11 @@
     }
 
     .settings-window {
-      width: 780px;
-      height: 560px;
+      width: min(780px, 100vw);
+      height: min(560px, 100vh);
       border-radius: 18px;
       display: grid;
-      grid-template-columns: 200px 1fr;
+      grid-template-columns: 200px minmax(0, 1fr);
       overflow: hidden;
     }
 
@@ -423,6 +423,22 @@
       flex-shrink: 0;
       margin-top: 1px;
     }
+    .row-label { min-width: 0; }
+    .row .isle-select { max-width: 55%; min-width: 0; }
+    .row input.isle-select { width: 50%; }
+    .row input[type="number"] { width: 96px; }
+    .sidebar-status span { overflow-wrap: anywhere; }
+    .switch:has(input:disabled) { opacity: .65; cursor: default; }
+    @media (max-width: 660px) {
+      .settings-window { grid-template-columns: 1fr; grid-template-rows: auto minmax(0, 1fr); border-radius: 0; }
+      .sidebar { padding: 6px; }
+      .sidebar .sidebar-brand, .sidebar .sidebar-status, .nav-item svg { display: none; }
+      .sidebar .nav-list { flex-direction: row; display: flex; overflow-x: auto; }
+      .nav-list .nav-item { flex-shrink: 0; width: auto; }
+      .row { flex-wrap: wrap; }
+      .row .isle-select { max-width: 100%; }
+      .grid-3 { grid-template-columns: 1fr; }
+    }
   </style>
 </head>
 <body>
@@ -478,7 +494,7 @@
       <header class="topbar">
         <div class="topbar-title" id="topbarTitle">General &amp; Dock</div>
         <div class="topbar-right">
-          <span class="badge safe"><span class="status-dot safe"></span>Instant-apply</span>
+          <span class="badge safe" id="saveStatus" role="status">Ready</span>
         </div>
       </header>
 
@@ -517,8 +533,8 @@
             <div class="bento-card">
               <div class="row">
                 <div class="row-label">
-                  <strong>Quiet startup</strong>
-                  <span>Launch collapsed as the 28×28 idle orb</span>
+                  <strong>Action sounds</strong>
+                  <span>Play a chime after opening an app</span>
                 </div>
                 <label class="switch">
                   <input type="checkbox" id="quietStartupToggle" checked />
@@ -527,8 +543,8 @@
               </div>
               <div class="row">
                 <div class="row-label">
-                  <strong>Fullscreen auto-hide</strong>
-                  <span>Hide dock during games and fullscreen video</span>
+                  <strong>Reduced motion</strong>
+                  <span>Limit pointer animation during actions</span>
                 </div>
                 <label class="switch">
                   <input type="checkbox" id="fullscreenHideToggle" checked />
@@ -637,15 +653,19 @@
             <div class="bento-title">API Key Status (Vault-Managed — Raw Keys Never Stored in DOM)</div>
             <div class="bento-card">
               <div class="row">
-                <div class="row-label"><strong>NVIDIA NIM</strong><span>Stored in Windows Credential Manager</span></div>
+                <div class="row-label"><strong>NVIDIA NIM</strong><span>Windows credentials or environment</span></div>
                 <span class="badge muted" id="keyNimBadge">Not set</span>
               </div>
               <div class="row">
-                <div class="row-label"><strong>Gemini</strong><span>Stored in Windows Credential Manager</span></div>
+                <div class="row-label"><strong>Groq</strong><span>Windows credentials or environment</span></div>
+                <span class="badge muted" id="keyGroqBadge">Not set</span>
+              </div>
+              <div class="row">
+                <div class="row-label"><strong>Gemini</strong><span>Windows credentials or environment</span></div>
                 <span class="badge muted" id="keyGeminiBadge">Not set</span>
               </div>
               <div class="row">
-                <div class="row-label"><strong>OpenAI</strong><span>Stored in Windows Credential Manager</span></div>
+                <div class="row-label"><strong>OpenAI</strong><span>Windows credentials or environment</span></div>
                 <span class="badge muted" id="keyOpenaiBadge">Not set</span>
               </div>
             </div>
@@ -654,6 +674,14 @@
           <div>
             <div class="bento-title">Routing Preferences</div>
             <div class="bento-card">
+              <div class="row">
+                <label class="row-label" for="modelSpec"><strong>Desktop model</strong><span>Provider and model ID</span></label>
+                <input class="isle-select" id="modelSpec" type="text" autocomplete="off" spellcheck="false" />
+              </div>
+              <div class="row">
+                <label class="row-label" for="fastModelSpec"><strong>Quick answers</strong><span>Leave blank to use the desktop model</span></label>
+                <input class="isle-select" id="fastModelSpec" type="text" autocomplete="off" spellcheck="false" />
+              </div>
               <div class="row">
                 <div class="row-label">
                   <strong>Effort Level</strong>
@@ -698,6 +726,18 @@
                 </div>
               </div>
               <div class="row">
+                <div class="row-label"><strong>Listening mode</strong><span>Choose how to start a voice turn</span></div>
+                <select class="isle-select" id="listenMode" aria-label="Listening mode">
+                  <option value="push">Push to talk</option>
+                  <option value="wake">Wake word</option>
+                  <option value="continuous">Continuous</option>
+                </select>
+              </div>
+              <div class="row">
+                <label class="row-label" for="endpointMs"><strong>End of speech</strong><span>Pause before submitting, in milliseconds</span></label>
+                <input class="isle-select" id="endpointMs" type="number" min="250" max="3000" step="10" />
+              </div>
+              <div class="row">
                 <div class="row-label"><strong>Language</strong><span>Recognition and transcript biasing</span></div>
                 <select class="isle-select" id="langSelect">
                   <option value="en">English</option>
@@ -712,9 +752,9 @@
             <div class="bento-title">Wake Word &amp; Output</div>
             <div class="bento-card">
               <div class="row">
-                <div class="row-label"><strong>Wake Word</strong><span>Hands-free activation phrase</span></div>
+                <div class="row-label"><strong>Wake word</strong><span>Say “Argus wake up” and wait for the cyan dot</span></div>
                 <div class="row-control">
-                  <span class="keycap">"Argus"</span>
+                  <span class="keycap">Argus wake up</span>
                   <label class="switch">
                     <input type="checkbox" id="wakeWordToggle" checked />
                     <span class="switch-track"></span>
@@ -722,18 +762,20 @@
                 </div>
               </div>
               <div class="row">
+                <div class="row-label"><strong>Speak replies</strong><span>Play answers through the selected output</span></div>
+                <label class="switch"><input type="checkbox" id="speakToggle" aria-label="Speak replies" /><span class="switch-track"></span></label>
+              </div>
+              <div class="row">
                 <div class="row-label"><strong>TTS Voice</strong><span>Spoken response synthesizer</span></div>
                 <select class="isle-select" id="ttsVoiceSelect">
-                  <option value="default">System Default</option>
-                  <option value="aria">Aria (Natural)</option>
-                  <option value="guy">Guy (Neural)</option>
-                  <option value="neerja">Neerja (Indian EN)</option>
+                  <option value="bm_george">George · Kokoro</option>
+                  <option value="bm_lewis">Lewis · Kokoro</option>
                 </select>
               </div>
               <div class="row">
                 <div class="row-label">
-                  <strong>Audio Pipeline Check</strong>
-                  <span>Test microphone, VAD, STT, and speaker output</span>
+                  <strong>Recognition engine check</strong>
+                  <span>Load the selected local speech model and check readiness</span>
                 </div>
                 <button class="btn btn-sm" id="runDiagnosticsBtn" type="button">Run Diagnostics</button>
               </div>
@@ -773,7 +815,7 @@
             <div>
               <div style="font-size:12.5px;font-weight:650;color:#DCFCE7;margin-bottom:2px;">Non-Bypassable Safety Guardrails Active</div>
               <div style="font-size:11.5px;line-height:1.4;color:rgba(255,255,255,0.78);">
-                Destructive file operations, external sends, payments, and privileged actions always require explicit user confirmation via the dock safety prompt (<span class="keycap">Esc</span> / <span class="keycap">Enter</span>). These gates cannot be disabled in Settings.
+                Review requests to send, delete, pay or sign in. Choose Allow or Cancel in the confirmation window. Requests expire without approval. Press Esc twice to stop.
               </div>
             </div>
           </div>
@@ -783,8 +825,8 @@
             <div class="bento-card">
               <div class="row">
                 <div class="row-label">
-                  <strong>Screen reading</strong>
-                  <span>Allow ARGUS to capture the active window when asked</span>
+                  <strong>Screen and app control</strong>
+                  <span>Allow desktop commands, screen capture and accessibility context</span>
                 </div>
                 <label class="switch">
                   <input type="checkbox" id="screenReadToggle" checked />
@@ -793,8 +835,8 @@
               </div>
               <div class="row">
                 <div class="row-label">
-                  <strong>Text &amp; UI reading</strong>
-                  <span>Allow accessibility tree text extraction for context</span>
+                  <strong>Microphone</strong>
+                  <span>Allow voice commands and push to talk</span>
                 </div>
                 <label class="switch">
                   <input type="checkbox" id="textReadToggle" checked />
@@ -824,6 +866,24 @@
             </div>
           </div>
 
+          <div>
+            <div class="bento-title">Desktop input</div>
+            <div class="bento-card">
+              <div class="row">
+                <div class="row-label"><strong>Allow Drive</strong><span>Requires approval before using the mouse and keyboard</span></div>
+                <label class="switch"><input type="checkbox" id="driveAllowed" aria-label="Allow Drive" /><span class="switch-track"></span></label>
+              </div>
+              <div class="row">
+                <label class="row-label" for="controlMode"><strong>Control mode</strong><span>Changes take effect on the next command</span></label>
+                <select id="controlMode" class="isle-select">
+                  <option value="background">Background</option>
+                  <option value="drive">Drive</option>
+                  <option value="guide">Guide</option>
+                  <option value="dry-run">Dry run</option>
+                </select>
+              </div>
+            </div>
+          </div>
           <div>
             <div class="bento-title">Session Data</div>
             <div class="bento-card">
@@ -866,6 +926,8 @@
       function sendCommand(payload) {
         if (window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === 'function') {
           window.chrome.webview.postMessage(payload);
+        } else if (window.argusHost) {
+          window.argusHost(payload);
         }
       }
 
@@ -1004,6 +1066,7 @@
         // Only boolean status flags accepted — never inject raw API keys into the DOM
         if (data.api_keys_configured) {
           setBadge('keyNimBadge', !!data.api_keys_configured.nvidia_nim, 'Configured', 'Not set');
+          setBadge('keyGroqBadge', !!data.api_keys_configured.groq, 'Configured', 'Not set');
           setBadge('keyGeminiBadge', !!data.api_keys_configured.gemini, 'Configured', 'Not set');
           setBadge('keyOpenaiBadge', !!data.api_keys_configured.openai, 'Configured', 'Not set');
         }
@@ -1089,12 +1152,14 @@
 
       // Checkboxes
       const TOGGLE_MAP = [
-        ['quietStartupToggle', 'quiet_startup'],
-        ['fullscreenHideToggle', 'fullscreen_hide'],
+        ['quietStartupToggle', 'sound_effects'],
+        ['fullscreenHideToggle', 'reduced_motion'],
         ['keepAliveToggle', 'keep_alive'],
         ['wakeWordToggle', 'wake_word'],
-        ['screenReadToggle', 'screen_read'],
-        ['textReadToggle', 'text_read'],
+        ['screenReadToggle', 'control_enabled'],
+        ['textReadToggle', 'voice_enabled'],
+        ['speakToggle', 'speak'],
+        ['driveAllowed', 'drive_allowed'],
         ['pwBlackoutToggle', 'pw_blackout'],
         ['hideShareToggle', 'hide_in_share']
       ];

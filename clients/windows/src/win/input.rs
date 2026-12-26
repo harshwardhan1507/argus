@@ -56,6 +56,8 @@ pub struct WinInput {
     uia: Option<IUIAutomation>,
     last_clicked: Option<(TargetBinding, isize)>,
     cancel: Option<Arc<AtomicBool>>,
+    /// Local actions can bind a window more narrowly than a process-wide Private scope.
+    pinned_window: Option<isize>,
 }
 
 fn check_cancel(cancel: Option<&AtomicBool>) -> Result<(), String> {
@@ -335,7 +337,7 @@ struct Readback {
 
 /// True when `el` or any same-process ancestor is a password field, or when
 /// that cannot be determined (fail-closed: secrets are never read).
-fn is_password_or_under(uia: &IUIAutomation, el: &IUIAutomationElement, pid: u32) -> bool {
+pub(super) fn is_password_or_under(uia: &IUIAutomation, el: &IUIAutomationElement, pid: u32) -> bool {
     // SAFETY: read-only UIA queries on a live element from this thread's client.
     unsafe {
         if el.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(true) {
@@ -364,7 +366,7 @@ fn is_password_or_under(uia: &IUIAutomation, el: &IUIAutomationElement, pid: u32
     }
 }
 
-fn read_text_pattern(tp: &IUIAutomationTextPattern) -> Option<(String, Option<String>)> {
+pub(super) fn read_text_pattern(tp: &IUIAutomationTextPattern) -> Option<(String, Option<String>)> {
     let cap = (background::MAX_READBACK_CHARS + 1) as i32;
     // SAFETY: read-only UIA TextPattern queries on a verified non-password element.
     unsafe {
@@ -454,6 +456,20 @@ fn post(h: HWND, msg: u32, wparam: usize, lparam: isize) -> Result<(), String> {
 }
 
 impl WinInput {
+    pub(super) fn pin_window(&mut self, hwnd: isize) {
+        self.pinned_window = Some(hwnd);
+    }
+
+    fn check_window(&self, h: HWND) -> Result<(), String> {
+        if let Some(raw) = self.pinned_window {
+            let root = probe::hwnd(raw);
+            if root != h && !unsafe { IsChild(root, h) }.as_bool() {
+                return Err("Input stopped because focus left the selected window".into());
+            }
+        }
+        Ok(())
+    }
+
     fn uia(&mut self) -> Option<&IUIAutomation> {
         if self.uia.is_none() {
             // SAFETY: COM (MTA) is initialized by win::init. Without UIA the
@@ -544,6 +560,7 @@ impl WinInput {
 
         if has_unicode && expected.is_some() {
             let h = Self::resolve_key_hwnd(uia, &mut focus, target, self.last_clicked, true)?;
+            self.check_window(h)?;
             readback = self.begin_readback(h, target);
         }
 
@@ -618,6 +635,7 @@ impl WinInput {
                 Msg::Char { unit } => {
                     let h = Self::resolve_key_hwnd(uia, &mut focus, target, self.last_clicked, true)?;
                     check_cancel(self.cancel.as_deref())?;
+                    self.check_window(h)?;
                     post(h, background::WM_CHAR, unit as usize, 1)?;
                 }
                 Msg::Sleep { ms } => std::thread::sleep(Duration::from_millis(ms)),
@@ -726,6 +744,7 @@ impl WinInput {
                 let _ = GetCursorPos(&mut cursor);
                 (cursor, GetForegroundWindow())
             };
+            self.check_window(front)?;
             let on_target = |x: f64, y: f64| {
                 // SAFETY: a plain query; the window is checked against the target.
                 owned_by(
@@ -756,7 +775,9 @@ impl WinInput {
             |held: &Held| keys::modifier_guard(&|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0, &keys::held_vks(held));
         // SAFETY: a plain read.
         let front = || unsafe { GetForegroundWindow() }.0 as isize;
-        let on_target = |w: isize| target.is_none_or(|t| owned_by(HWND(w as *mut _), t));
+        let pinned = self.pinned_window;
+        let on_target =
+            |w: isize| pinned.is_none_or(|raw| w == raw) && target.is_none_or(|t| owned_by(HWND(w as *mut _), t));
         let mut watch = keys::TypingWatch::new(&user_input, &modifiers, &front, &on_target);
         let cancel = self.cancel.as_deref();
         check_cancel(cancel)?;
