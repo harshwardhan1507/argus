@@ -30,11 +30,18 @@ compiled from the packaged C# source using Windows' .NET Framework compiler
 into the current user's local application data. No additional Python or
 Rust package is needed for speech recognition.
 
-Build `freefall-app` from `clients/windows` with the repository's pinned Rust
+Build `argus-app` from `clients/windows` with the repository's pinned Rust
 toolchain and Windows MSVC/SDK tools. A source build uses `FREEFALL_PYTHON`
 to choose a Python environment with this branch installed. An MSI build
-stages the app with its own brain. The repository's Windows build workflow
-produces the native executable and fixture for local validation.
+(`ARGUS-<version>-x64.msi`, released as `ARGUS-windows-x64.msi`) stages the
+app with its own brain under `C:\Program Files\ARGUS` using ARGUS's own
+`UpgradeCode` (`{A595E7A6-B68A-423A-B4E9-E76CF119F7EA}`). Because older
+ARGUS builds shared upstream Freefall's `UpgradeCode` and install folder, they
+cannot be distinguished from upstream Freefall installs automatically: uninstall
+older Freefall-branded ARGUS builds manually before installing ARGUS. Existing
+`%APPDATA%\Freefall\app.txt` settings are read non-destructively as a fallback
+until `%APPDATA%\ARGUS\app.txt` is saved; Credential Manager keys under
+`Freefall:<ENV>` must be re-entered under `ARGUS:<ENV>`.
 
 ## Local speech model
 

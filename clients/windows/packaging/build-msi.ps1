@@ -1,9 +1,9 @@
 <#
 .SYNOPSIS
-  Build the Freefall MSI for Windows x64: the client and the bundled brain.
+  Build the ARGUS MSI for Windows x64: the client and the bundled brain.
 
 .DESCRIPTION
-  1. cargo build --locked --release of freefall-windows and freefall-app.
+  1. cargo build --locked --release of argus-windows and argus-app.
   2. The python.org Windows embeddable Python (pinned version and SHA-256
      below). Its python.exe, DLLs and .pyd files are signed by the Python
      Software Foundation, so Windows Smart App Control (signed or reputable
@@ -15,7 +15,7 @@
      (--require-hashes --no-deps, wheels only, PyPI only, no pip config), then
      the brain built offline from this checkout, by a host Python of the same
      minor version (the embeddable one has no pip).
-  4. WiX Toolset 5 (pinned) builds out\Freefall-<version>-x64.msi.
+  4. WiX Toolset 5 (pinned) builds out\ARGUS-<version>-x64.msi.
 
   It builds a file. It does not sign, upload or publish anything. It prints
   the shipped executables, DLLs and .pyd files that are not signed (the
@@ -58,13 +58,13 @@ Write-Host "1/4 client (release)"
 $CargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME ".cargo" }
 $PreviousRustFlags = $env:RUSTFLAGS
 try {
-  $env:RUSTFLAGS = "-C target-feature=+crt-static --remap-path-prefix=$Root=freefall --remap-path-prefix=$CargoHome=cargo"
-  cargo build --locked --release --manifest-path (Join-Path $Root "clients\Cargo.toml") -p freefall-windows --bin freefall-windows --bin freefall-app
+  $env:RUSTFLAGS = "-C target-feature=+crt-static --remap-path-prefix=$Root=argus --remap-path-prefix=$CargoHome=cargo"
+  cargo build --locked --release --manifest-path (Join-Path $Root "clients\Cargo.toml") -p freefall-windows --bin argus-windows --bin argus-app
   if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 } finally {
   $env:RUSTFLAGS = $PreviousRustFlags
 }
-foreach ($Exe in "freefall-windows.exe", "freefall-app.exe") {
+foreach ($Exe in "argus-windows.exe", "argus-app.exe") {
   Copy-Item -LiteralPath (Join-Path $Root "clients\target\release\$Exe") -Destination (Join-Path $Stage "bin")
   & $HostPython -I (Join-Path $Root "scripts\ci\check_msi.py") imports (Join-Path $Stage "bin\$Exe")
   if ($LASTEXITCODE -ne 0) { throw "$Exe needs a Visual C++ runtime DLL (see above)" }
@@ -235,13 +235,13 @@ if ($LASTEXITCODE -ne 0) { throw "the bundled brain does not import" }
 # What mcp needs of the pruned pywin32 (Job Objects for stdio child processes).
 & $Python -I -B -c "import pywintypes, win32api, win32con, win32job, mcp.os.win32.utilities; print('pywin32 ok')"
 if ($LASTEXITCODE -ne 0) { throw "pywin32 as pruned does not import" }
-# The launchers: freefall.cmd (the Start menu entry) starts the brain through
-# freefall-brain.cmd and asks for tasks; bin\freefall-brain.cmd runs that one
-# from PATH, which holds only bin\ (public #1105). cmd.exe runs them, so no
+# The launchers: argus.cmd (the Start menu entry) starts the brain through
+# argus-brain.cmd and asks for tasks; bin\argus.cmd and bin\argus-brain.cmd
+# run them from PATH, which holds only bin\. cmd.exe runs them, so no
 # new program ships. Written with CRLF line ends: cmd can miss a `goto` label
 # in a file with LF only, whatever the checkout's line ends are.
 function Test-Ascii([string] $Text) { -not @($Text.ToCharArray() | Where-Object { [int] $_ -gt 127 }) }
-foreach ($Launcher in @("freefall.cmd", "freefall-brain.cmd", "bin\freefall-brain.cmd")) {
+foreach ($Launcher in @("argus.cmd", "argus-brain.cmd", "bin\argus.cmd", "bin\argus-brain.cmd")) {
   $Text = [IO.File]::ReadAllText((Join-Path $Here $Launcher))
   if (-not (Test-Ascii $Text)) { throw "$Launcher must be ASCII" }
   [IO.File]::WriteAllText((Join-Path $Stage $Launcher), ($Text -replace "`r?`n", "`r`n"), [Text.Encoding]::ASCII)
@@ -268,7 +268,7 @@ $CargoNeedles = @($CargoHome) | ForEach-Object { $_; $_.Replace('\', '/') } | Se
 $Own = @(Get-ChildItem -LiteralPath (Join-Path $Stage "bin") -Recurse -File) +
   @(Get-ChildItem -LiteralPath $SitePackages -Directory | Where-Object { $_.Name -eq "freefall" -or $_.Name -like "freefall-*.dist-info" } |
     Get-ChildItem -Recurse -File) +
-  @(Get-Item -LiteralPath (Join-Path $Stage "freefall-brain.cmd"))
+  @(Get-Item -LiteralPath (Join-Path $Stage "argus-brain.cmd"))
 if ($Own.Count -lt 3) { throw "the files to check for the cargo home were not found" }
 $Hits = @(Get-ChildItem -LiteralPath $Stage -Recurse -File | Select-String -SimpleMatch -Pattern $Needles -List) +
   @($Own | Select-String -SimpleMatch -Pattern $CargoNeedles -List)
@@ -294,7 +294,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $Tools "wix.exe"))) {
   if ($LASTEXITCODE -ne 0) { throw "cannot install WiX $WixVersion" }
 }
 $Wix = Join-Path $Tools "wix.exe"
-$Msi = Join-Path $Out "Freefall-$Version-x64.msi"
+$Msi = Join-Path $Out "ARGUS-$Version-x64.msi"
 # The UI extension (license, progress and last pages), pinned to the WiX
 # version, in a cache under out\ (wix reads .wix\extensions in the current
 # folder) so no extension from this machine's global cache is used.
@@ -303,7 +303,7 @@ Push-Location -LiteralPath $Out
 try {
   & $Wix extension add $UiExt
   if ($LASTEXITCODE -ne 0) { throw "cannot add $UiExt" }
-  & $Wix build (Join-Path $Here "Freefall.wxs") -arch x64 -ext $UiExt `
+  & $Wix build (Join-Path $Here "ARGUS.wxs") -arch x64 -ext $UiExt `
     -d "Version=$Version" -d "StageDir=$Stage" -d "LicenseRtf=$LicenseRtf" -o $Msi
   if ($LASTEXITCODE -ne 0) { throw "wix build failed" }
 } finally {

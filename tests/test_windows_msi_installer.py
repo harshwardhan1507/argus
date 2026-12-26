@@ -21,9 +21,9 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 PKG = ROOT / "clients/windows/packaging"
-WXS_TEXT = (PKG / "Freefall.wxs").read_text(encoding="utf-8")
+WXS_TEXT = (PKG / "ARGUS.wxs").read_text(encoding="utf-8")
 SCRIPT = (PKG / "build-msi.ps1").read_text(encoding="utf-8")
-START = (PKG / "freefall.cmd").read_text(encoding="utf-8")
+START = (PKG / "argus.cmd").read_text(encoding="utf-8")
 CHECK = (PKG / "check-msi.ps1").read_text(encoding="utf-8")
 WORKFLOWS = {
     name: (ROOT / ".github/workflows" / name).read_text(encoding="utf-8")
@@ -37,11 +37,13 @@ def wxs() -> ET.Element:
     return ET.fromstring(WXS_TEXT)
 
 
-def test_the_package_keeps_its_identity():
+def test_the_package_has_its_argus_identity():
     pkg = wxs().find(f"{W}Package")
-    # The same upgrade code, so a new MSI upgrades the v0.2.0 one in place.
-    assert pkg.get("UpgradeCode") == "8CE23E8A-4ACA-422D-93C7-FC73103F1D20"
-    assert pkg.get("Scope") == "perMachine" and pkg.get("Name") == pkg.get("Manufacturer") == "Freefall"
+    # Distinct from upstream Freefall's UpgradeCode so installing ARGUS never
+    # silently removes or overwrites an upstream Freefall installation.
+    assert pkg.get("UpgradeCode") == "A595E7A6-B68A-423A-B4E9-E76CF119F7EA"
+    assert pkg.get("UpgradeCode") != "8CE23E8A-4ACA-422D-93C7-FC73103F1D20"
+    assert pkg.get("Scope") == "perMachine" and pkg.get("Name") == pkg.get("Manufacturer") == "ARGUS"
     assert pkg.find(f"{W}MajorUpgrade") is not None
 
 
@@ -52,11 +54,11 @@ def test_a_start_menu_entry_runs_the_launcher():
     comps = {c.get("Id"): c for c in menu[0].findall(f"{W}Component")}
     assert comps.keys() == {"StartMenuEntry", "StartMenuApp"}
     (app,) = comps["StartMenuApp"].findall(f"{W}Shortcut")
-    assert app.get("Name") == "Freefall App" and app.get("Target") == "[INSTALLFOLDER]bin\\freefall-app.exe"
+    assert app.get("Name") == "ARGUS App" and app.get("Target") == "[INSTALLFOLDER]bin\\argus-app.exe"
     assert comps["StartMenuApp"].find(f"{W}RegistryValue").get("Root") == "HKCU"  # ICE43
     comp = comps["StartMenuEntry"]
     (link,) = comp.findall(f"{W}Shortcut")
-    assert link.get("Name") == "Freefall" and link.get("Target") == "[INSTALLFOLDER]freefall.cmd"
+    assert link.get("Name") == "ARGUS" and link.get("Target") == "[INSTALLFOLDER]argus.cmd"
     assert link.get("WorkingDirectory") == "INSTALLFOLDER"
     key = comp.find(f"{W}RegistryValue")
     assert key.get("KeyPath") == "yes" and key.get("Root") == "HKCU"  # ICE43
@@ -161,40 +163,38 @@ def test_the_build_pins_the_ui_extension_and_passes_the_license():
 
 
 def test_the_build_ships_the_client_and_the_app():
-    # The client and the app (freefall-app.exe); cmd.exe runs the launchers.
-    assert 'foreach ($Exe in "freefall-windows.exe", "freefall-app.exe")' in SCRIPT
+    # The client and the app (argus-app.exe); cmd.exe runs the launchers.
+    assert 'foreach ($Exe in "argus-windows.exe", "argus-app.exe")' in SCRIPT
     assert '"clients\\target\\release\\$Exe"' in SCRIPT
-    assert 'foreach ($Launcher in @("freefall.cmd", "freefall-brain.cmd", "bin\\freefall-brain.cmd"))' in SCRIPT
+    assert 'foreach ($Launcher in @("argus.cmd", "argus-brain.cmd", "bin\\argus.cmd", "bin\\argus-brain.cmd"))' in SCRIPT
     assert '($Text -replace "`r?`n", "`r`n")' in SCRIPT, "launchers are written with CRLF"
 
 
-def test_freefall_brain_cmd_works_by_name_from_path():
-    """Public #1105: in a new CMD window, `freefall-brain.cmd` was "not
-    recognized". The installer puts only bin\\ on PATH, and the brain launcher
-    sits one folder up. bin\\freefall-brain.cmd runs it, and the install check
-    finds both commands on the new PATH and starts the brain by name."""
+def test_argus_and_brain_cmd_work_by_name_from_path():
     envs = [e for e in wxs().iter(f"{W}Environment") if e.get("Name") == "PATH"]
     assert [e.get("Value") for e in envs] == ["[INSTALLFOLDER]bin"], "PATH gets bin\\ and nothing else"
-    # The machine PATH, taken away on uninstall (public #1131).
+    # The machine PATH, taken away on uninstall.
     assert envs[0].get("System") == "yes" and envs[0].get("Permanent") == "no"
-    shim = (PKG / "bin" / "freefall-brain.cmd").read_text(encoding="utf-8")
+    shim = (PKG / "bin" / "argus-brain.cmd").read_text(encoding="utf-8")
     assert shim.isascii()
     code = [ln.strip() for ln in shim.splitlines() if ln.strip() and not ln.strip().lower().startswith("rem")]
-    # The real launcher, one folder up, with every argument (--port and the like).
-    assert code == ["@echo off", '"%~dp0..\\freefall-brain.cmd" %*']
-    brain = (PKG / "freefall-brain.cmd").read_text(encoding="utf-8")
+    assert code == ["@echo off", '"%~dp0..\\argus-brain.cmd" %*']
+    argus_shim = (PKG / "bin" / "argus.cmd").read_text(encoding="utf-8")
+    assert argus_shim.isascii()
+    argus_code = [ln.strip() for ln in argus_shim.splitlines() if ln.strip() and not ln.strip().lower().startswith("rem")]
+    assert argus_code == ["@echo off", '"%~dp0..\\argus.cmd" %*']
+    brain = (PKG / "argus-brain.cmd").read_text(encoding="utf-8")
     assert '"%~dp0brain\\python\\python.exe" -I -B -m' in brain, (
         "resolves from its own folder, wherever it is called from"
     )
     for needle in (
-        '"bin\\freefall-brain.cmd"',
+        '"bin\\argus.cmd"',
+        '"bin\\argus-brain.cmd"',
         '[Environment]::GetEnvironmentVariable("Path", "Machine")',
         "& where.exe $Name",
-        '@("freefall-brain.cmd", "freefall-windows.exe")',
-        'cmd.exe /d /c "freefall-brain.cmd --help"',
+        '@("argus.cmd", "argus-brain.cmd", "argus-windows.exe")',
+        'cmd.exe /d /c "argus-brain.cmd --help"',
         "$env:Path = $OldPath",
-        # Public #1131: bin\ is on the machine PATH and gone after uninstall;
-        # by name, from a folder with no launcher, the installed copy answers.
         "machine PATH is missing $BinDir",
         "machine PATH still has $BinDir after uninstall",
         "Push-Location -LiteralPath $env:TEMP",
@@ -222,7 +222,7 @@ def test_the_launcher_starts_the_brain_once_and_runs_tasks_in_dry_run():
     # Says plainly, before anything, that the Windows preview does not act yet.
     notice = START.index("It does not click or type yet.")
     assert notice < START.index('"%CLIENT%"') and "plans each task and shows what it would do" in START
-    assert 'start "Freefall brain" /min "%HERE%freefall-brain.cmd" --only-named-hosted' in body
+    assert 'start "ARGUS brain" /min "%HERE%argus-brain.cmd" --only-named-hosted' in body
     # A typed task stays text: delayed expansion, quotes dropped, one argument.
     assert "setlocal EnableDelayedExpansion" in body and 'set "TASK=!TASK:"=!"' in body
     assert '"!CLIENT!" --text "!TASK!"' in body
@@ -250,10 +250,10 @@ def test_the_launcher_stops_when_the_client_fails_and_never_says_ready(tmp_path)
     folder with spaces, parentheses and &, with a .cmd stand-in for the client
     (called with call) that exits with the codes given, and the brain start
     and task prompt replaced, so nothing waits, opens or listens."""
-    script = START.replace(r"bin\freefall-windows.exe", r"bin\freefall-windows.cmd")
+    script = START.replace(r"bin\argus-windows.exe", r"bin\argus-windows.cmd")
     script = script.replace('"%CLIENT%" --fake', 'call "%CLIENT%" --fake')
-    script = script.replace('start "Freefall brain" /min "%HERE%', 'call "%HERE%')
-    script = script.replace('set /p "TASK=What should Freefall do? "', "echo TASK-PROMPT& exit /b 0")
+    script = script.replace('start "ARGUS brain" /min "%HERE%', 'call "%HERE%')
+    script = script.replace('set /p "TASK=What should ARGUS do? "', "echo TASK-PROMPT& exit /b 0")
     # The owner token comes from the bundled Python; the stand-in prints a fixed one.
     token_call = 'call "%MISSING%" -I -B -c "import secrets; print(secrets.token_hex(32))"'
     assert token_call in script
@@ -261,24 +261,24 @@ def test_the_launcher_stops_when_the_client_fails_and_never_says_ready(tmp_path)
     assert script.count('call "%CLIENT%" --fake') == 2 and "TASK-PROMPT" in script and 'start "' not in script
 
     def run(codes, default=0, *, client=True, brain=True, python=True, env=None):
-        here = tmp_path / f"case {len(list(tmp_path.iterdir()))}" / "Free fall (x86) & co"
+        here = tmp_path / f"case {len(list(tmp_path.iterdir()))}" / "Arg us (x86) & co"
         (here / "bin").mkdir(parents=True)
-        (here / "freefall.cmd").write_text(script, encoding="ascii")
+        (here / "argus.cmd").write_text(script, encoding="ascii")
         if client:
-            (here / "bin/freefall-windows.cmd").write_text(_FAKE_CLIENT, encoding="ascii")
+            (here / "bin/argus-windows.cmd").write_text(_FAKE_CLIENT, encoding="ascii")
         for i, code in enumerate(codes, 1):
             (here / f"bin/code{i}.txt").write_text(f"{code}\n", encoding="ascii")
         (here / "bin/default.txt").write_text(f"{default}\n", encoding="ascii")
         if brain:
             # The brain records the owner token it was started with.
             brain_cmd = '@echo off\n>"%~dp0started.txt" echo %FREEFALL_OWNER_TOKEN% %FREEFALL_OWNER_BRAIN%\n'
-            (here / "freefall-brain.cmd").write_text(brain_cmd, encoding="ascii")
+            (here / "argus-brain.cmd").write_text(brain_cmd, encoding="ascii")
         if python:
             (here / "brain/python").mkdir(parents=True)
             (here / "brain/python/python.exe").write_bytes(b"MZ")
         # stdin from nul: timeout and pause return at once.
         done = subprocess.run(
-            ["cmd.exe", "/d", "/c", "call", str(here / "freefall.cmd")],
+            ["cmd.exe", "/d", "/c", "call", str(here / "argus.cmd")],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -292,7 +292,7 @@ def test_the_launcher_stops_when_the_client_fails_and_never_says_ready(tmp_path)
             assert started.read_text().split() == ["0" * 64, "ws://127.0.0.1:8765/v1/session"]
         return done.returncode, done.stdout, probes, started.exists()
 
-    connected = "Connected to the Freefall brain"
+    connected = "Connected to the ARGUS brain"
 
     def stopped(result, *named):
         code, out, _, started = result
@@ -300,20 +300,19 @@ def test_the_launcher_stops_when_the_client_fails_and_never_says_ready(tmp_path)
         for text in named:
             assert text in out, (text, out)
 
-    client = "Free fall (x86) & co\\bin\\freefall-windows.cmd"
+    client = "Arg us (x86) & co\\bin\\argus-windows.cmd"
     stopped(run([], client=False), "client is missing", client)
     stopped(run([2]), "code 2:", client)
     stopped(run([-1073741515]), "code -1073741515:", client)
-    # Another Freefall's brain answers and serves only its own Freefall (exit 3):
-    # say so at once instead of starting a brain that cannot get the port.
-    stopped(run([3]), "Freefall is already running", '"Freefall brain" window')
+    # Another ARGUS/Freefall brain answers and serves only its own app (exit 3):
+    stopped(run([3]), "ARGUS is already running", '"ARGUS brain" window')
     # An ERRORLEVEL variable in the environment must not stand in for the code.
     stopped(run([2], env={"ERRORLEVEL": "0"}), "code 2:", client)
     # A token left in the environment is cleared: only the fresh one reaches the brain.
     code, _, _, started = run([1, 0], env={"FREEFALL_OWNER_TOKEN": "stale" * 8})
     assert code == 0 and started
-    stopped(run([1], brain=False), "Free fall (x86) & co\\freefall-brain.cmd")
-    stopped(run([1], python=False), "Free fall (x86) & co\\brain\\python\\python.exe")
+    stopped(run([1], brain=False), "Arg us (x86) & co\\argus-brain.cmd")
+    stopped(run([1], python=False), "Arg us (x86) & co\\brain\\python\\python.exe")
     # Unchanged: a brain that answers is reused without its files; one that
     # starts is waited for, through a crash on a retry; 61 probes then stop.
     code, out, probes, started = run([0], brain=False, python=False)
@@ -329,15 +328,15 @@ def test_ci_and_release_install_check_and_remove_the_msi():
         job = re.search(r"(?ms)^  msi:\n(.*?)(?=^  [\w-]+:\n|\Z)", text).group(1)
         assert job.index("build-msi.ps1") < job.index("check-msi.ps1"), name
     for needle in (
-        'DisplayName -ceq "Freefall"',
+        'DisplayName -ceq "ARGUS"',
         'Join-Path $env:ProgramData "Microsoft\\Windows\\Start Menu\\Programs"',
-        '"Freefall" = "freefall.cmd"',
-        '"Freefall App" = "bin\\freefall-app.exe"',
+        '"ARGUS" = "argus.cmd"',
+        '"ARGUS App" = "bin\\argus-app.exe"',
         "Join-Path $InstallDir $Shortcuts[$Name]",
         "/qn",
         "/l*v",
         "-notin @(0, 3010, 1641)",
-        "still lists Freefall after uninstall",
+        "still lists ARGUS after uninstall",
         "is still there after uninstall",
         "import freefall.cli, pywintypes, win32api, win32con, win32job, mcp.os.win32.utilities",
     ):
