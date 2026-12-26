@@ -134,8 +134,9 @@ impl D3d {
     }
 }
 
-/// The newest frame Windows has sent that nobody has read yet.
-type Newest = Arc<Mutex<Option<Direct3D11CaptureFrame>>>;
+/// The newest frame Windows has sent that nobody has read yet, with stale-drop
+/// and frame-age telemetry.
+type Newest = Arc<Mutex<frame::FrameSlot<Direct3D11CaptureFrame>>>;
 
 /// A started capture: its frame pool, its session, and where its frames land.
 type Running = (Direct3D11CaptureFramePool, GraphicsCaptureSession, Newest);
@@ -153,6 +154,8 @@ struct Stream {
     waiting: bool,
     /// The content size the capture was last started again for.
     regrown: Option<SizeInt32>,
+    /// Dropped stale frames carried over from earlier pool generations (resizes).
+    dropped_stale_offset: u64,
 }
 
 impl Stream {
@@ -168,7 +171,20 @@ impl Stream {
             last: None,
             waiting: true,
             regrown: None,
+            dropped_stale_offset: 0,
         })
+    }
+
+    fn drain_into(pool: &Direct3D11CaptureFramePool, slot: &Newest) {
+        while let Ok(f) = pool.TryGetNextFrame() {
+            let old = slot
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .replace(f, Instant::now());
+            if let Some(old) = old {
+                let _ = old.Close();
+            }
+        }
     }
 
     fn start(d3d: &D3d, item: &GraphicsCaptureItem, size: SizeInt32) -> Result<Running, String> {
@@ -186,11 +202,7 @@ impl Stream {
         pool.FrameArrived(&TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(
             move |pool, _| {
                 if let Some(pool) = pool.as_ref() {
-                    while let Ok(f) = pool.TryGetNextFrame() {
-                        if let Some(old) = slot.lock().unwrap_or_else(PoisonError::into_inner).replace(f) {
-                            let _ = old.Close();
-                        }
-                    }
+                    Self::drain_into(pool, &slot);
                 }
                 Ok(())
             },
@@ -210,8 +222,20 @@ impl Stream {
         Ok((pool, session, newest))
     }
 
-    fn take(&self) -> Option<Direct3D11CaptureFrame> {
-        self.newest.lock().unwrap_or_else(PoisonError::into_inner).take()
+    /// Drain any queued frames still sitting in the pool and take only the
+    /// newest frame along with its age in milliseconds.
+    fn take(&self) -> Option<(Direct3D11CaptureFrame, u64)> {
+        Self::drain_into(&self.pool, &self.newest);
+        self.newest
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take(Instant::now())
+    }
+
+    fn frame_stats(&self) -> frame::FrameStats {
+        let mut stats = self.newest.lock().unwrap_or_else(PoisonError::into_inner).stats();
+        stats.dropped_stale_frames = stats.dropped_stale_frames.saturating_add(self.dropped_stale_offset);
+        stats
     }
 
     /// The newest frame, read back. Waits for the first frame of a capture;
@@ -224,7 +248,7 @@ impl Stream {
                 Duration::ZERO
             };
         loop {
-            if let Some(f) = self.take() {
+            if let Some((f, _age_ms)) = self.take() {
                 let read = Self::read(d3d, &f);
                 let _ = f.Close(); // hands the buffer back to the pool
                 // A minimized window can send a frame with no pixels: the last
@@ -242,6 +266,13 @@ impl Stream {
                         // loop; without that frame the cut-off one stands (still
                         // only this item's own pixels).
                         let (pool, session, newest) = Self::start(d3d, &self.item, content)?;
+                        self.dropped_stale_offset = self.dropped_stale_offset.saturating_add(
+                            self.newest
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .stats()
+                                .dropped_stale_frames,
+                        );
                         self.close();
                         (self.pool, self.session, self.newest, self.size) = (pool, session, newest, content);
                         self.regrown = Some(content);
@@ -281,7 +312,12 @@ impl Stream {
     fn close(&self) {
         let _ = self.session.Close();
         let _ = self.pool.Close();
-        if let Some(f) = self.take() {
+        if let Some(f) = self
+            .newest
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take_discard()
+        {
             let _ = f.Close();
         }
     }
@@ -337,6 +373,10 @@ pub struct WinCapture {
     streams: HashMap<isize, Stream>,
     /// Private mode: the bound app instance. None: full screen only.
     target: Option<TargetBinding>,
+    /// Stale frames dropped by streams that have since been closed.
+    closed_dropped_stale_frames: u64,
+    /// Age (ms) of the most recently consumed frame across streams.
+    last_frame_age_ms: Option<u64>,
 }
 
 impl WinCapture {
@@ -361,7 +401,31 @@ impl WinCapture {
             monitors,
             streams: HashMap::new(),
             target,
+            closed_dropped_stale_frames: 0,
+            last_frame_age_ms: None,
         })
+    }
+
+    /// Snapshot of newest-frame-only capture telemetry (stale frames dropped
+    /// across open and closed streams, and age of the most recent frame read).
+    #[allow(dead_code)]
+    pub fn frame_stats(&self) -> frame::FrameStats {
+        let open_dropped = self
+            .streams
+            .values()
+            .fold(0u64, |acc, s| acc.saturating_add(s.frame_stats().dropped_stale_frames));
+        frame::FrameStats {
+            dropped_stale_frames: self.closed_dropped_stale_frames.saturating_add(open_dropped),
+            last_frame_age_ms: self.last_frame_age_ms,
+        }
+    }
+
+    fn remove_stream(&mut self, key: isize) {
+        if let Some(stream) = self.streams.remove(&key) {
+            self.closed_dropped_stale_frames = self
+                .closed_dropped_stale_frames
+                .saturating_add(stream.frame_stats().dropped_stale_frames);
+        }
     }
 
     fn interop() -> Result<IGraphicsCaptureItemInterop, String> {
@@ -381,7 +445,7 @@ impl WinCapture {
         let old_pairs: Vec<(isize, [i32; 4])> = self.monitors.iter().map(|m| (m.handle.0 as isize, m.rect)).collect();
         let new_pairs: Vec<(isize, [i32; 4])> = fresh.iter().map(|m| (m.handle.0 as isize, m.rect)).collect();
         for key in winlist::stale_monitor_keys(&old_pairs, &new_pairs) {
-            self.streams.remove(&key);
+            self.remove_stream(key);
         }
         self.monitors = fresh;
     }
@@ -400,7 +464,15 @@ impl WinCapture {
             self.streams.insert(key, Stream::open(&self.d3d, item)?);
         }
         let d3d = &self.d3d;
-        let img = self.streams.get_mut(&key).unwrap().latest(d3d)?;
+        let age = {
+            let stream = self.streams.get_mut(&key).unwrap();
+            let _ = stream.latest(d3d)?;
+            stream.frame_stats().last_frame_age_ms
+        };
+        if let Some(age) = age {
+            self.last_frame_age_ms = Some(age);
+        }
+        let img = self.streams.get(&key).unwrap().last.as_ref().unwrap();
         Ok((img, m.rect))
     }
 
@@ -412,7 +484,15 @@ impl WinCapture {
             self.streams.insert(hwnd, Stream::open(&self.d3d, item)?);
         }
         let d3d = &self.d3d;
-        self.streams.get_mut(&hwnd).unwrap().latest(d3d)
+        let age = {
+            let stream = self.streams.get_mut(&hwnd).unwrap();
+            let _ = stream.latest(d3d)?;
+            stream.frame_stats().last_frame_age_ms
+        };
+        if let Some(age) = age {
+            self.last_frame_age_ms = Some(age);
+        }
+        Ok(self.streams.get(&hwnd).unwrap().last.as_ref().unwrap())
     }
 
     fn encode(&self, img: Bgra, owner: Option<TargetBinding>) -> Result<Frame, String> {
@@ -502,7 +582,15 @@ impl Capture for WinCapture {
         }
         // Close streams of windows that are gone; the monitor streams stay.
         let live: Vec<isize> = wanted.iter().map(|(h, _, _)| *h).collect();
-        self.streams.retain(|k, _| *k < 0 || live.contains(k));
+        let stale: Vec<isize> = self
+            .streams
+            .keys()
+            .copied()
+            .filter(|k| *k >= 0 && !live.contains(k))
+            .collect();
+        for k in stale {
+            self.remove_stream(k);
+        }
         let mut images: Vec<(Bgra, [f64; 4], [f64; 4])> = Vec::new();
         for (hwnd, rect, part) in wanted {
             let img = self.window_image(hwnd)?.clone();
@@ -511,7 +599,7 @@ impl Capture for WinCapture {
             // are dropped, never composited.
             let (pid, _) = probe::owner_of(probe::hwnd(hwnd));
             if pid != target.pid || probe::start_time(pid) != Some(target.start_time) {
-                self.streams.remove(&hwnd);
+                self.remove_stream(hwnd);
                 continue;
             }
             images.push((img, rect, part));

@@ -11,6 +11,74 @@ pub struct Bgra {
     pub data: Vec<u8>,
 }
 
+/// Snapshot of capture frame-freshness telemetry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FrameStats {
+    pub dropped_stale_frames: u64,
+    pub last_frame_age_ms: Option<u64>,
+}
+
+/// Age of a frame in milliseconds between arrival and consumption (saturating).
+pub fn frame_age_ms(arrived_at: std::time::Instant, now: std::time::Instant) -> u64 {
+    u64::try_from(now.saturating_duration_since(arrived_at).as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Holds at most one unread frame: the newest one. Replacing an unread frame
+/// returns it for disposal and increments `dropped_stale_frames`.
+#[derive(Debug)]
+pub struct FrameSlot<T> {
+    latest: Option<(T, std::time::Instant)>,
+    dropped_stale_frames: u64,
+    last_frame_age_ms: Option<u64>,
+}
+
+impl<T> Default for FrameSlot<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> FrameSlot<T> {
+    pub fn new() -> Self {
+        Self {
+            latest: None,
+            dropped_stale_frames: 0,
+            last_frame_age_ms: None,
+        }
+    }
+
+    /// Store `frame` as the newest frame. If an older frame was still waiting,
+    /// count it as dropped and return it so the caller can release it outside
+    /// any lock.
+    pub fn replace(&mut self, frame: T, arrived_at: std::time::Instant) -> Option<T> {
+        let old = self.latest.replace((frame, arrived_at)).map(|(f, _)| f);
+        if old.is_some() {
+            self.dropped_stale_frames = self.dropped_stale_frames.saturating_add(1);
+        }
+        old
+    }
+
+    /// Take the newest waiting frame and record its age in milliseconds.
+    pub fn take(&mut self, now: std::time::Instant) -> Option<(T, u64)> {
+        let (frame, arrived_at) = self.latest.take()?;
+        let age_ms = frame_age_ms(arrived_at, now);
+        self.last_frame_age_ms = Some(age_ms);
+        Some((frame, age_ms))
+    }
+
+    /// Drop any waiting frame on teardown without overwriting `last_frame_age_ms`.
+    pub fn take_discard(&mut self) -> Option<T> {
+        self.latest.take().map(|(f, _)| f)
+    }
+
+    pub fn stats(&self) -> FrameStats {
+        FrameStats {
+            dropped_stale_frames: self.dropped_stale_frames,
+            last_frame_age_ms: self.last_frame_age_ms,
+        }
+    }
+}
+
 /// Limit the longer edge before encoding. A second resize by the model
 /// can put its pixel coordinates in a different space than the sent frame
 /// (and the brain refuses frames over 16 MP).
@@ -614,5 +682,133 @@ mod tests {
         assert_eq!(stride, 12);
         assert_eq!(&buf[..9], &[1, 2, 3, 1, 2, 3, 1, 2, 3]);
         assert_eq!(buf.len(), 24);
+    }
+
+    #[test]
+    fn frame_age_ms_handles_elapsed_and_reversed_instants() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_millis(42);
+        assert_eq!(frame_age_ms(t0, t0), 0);
+        assert_eq!(frame_age_ms(t0, t1), 42);
+        assert_eq!(frame_age_ms(t1, t0), 0, "saturates when now < arrived_at");
+    }
+
+    #[test]
+    fn frame_slot_keeps_only_newest_and_tracks_stale_drops_and_age() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let mut slot = FrameSlot::new();
+        assert_eq!(slot.stats(), FrameStats::default());
+
+        assert_eq!(slot.replace("frame-1", t0), None);
+        assert_eq!(slot.replace("frame-2", t0 + Duration::from_millis(10)), Some("frame-1"));
+        assert_eq!(slot.replace("frame-3", t0 + Duration::from_millis(25)), Some("frame-2"));
+        assert_eq!(
+            slot.stats(),
+            FrameStats {
+                dropped_stale_frames: 2,
+                last_frame_age_ms: None,
+            }
+        );
+
+        let (frame, age_ms) = slot.take(t0 + Duration::from_millis(40)).unwrap();
+        assert_eq!(frame, "frame-3");
+        assert_eq!(age_ms, 15);
+        assert_eq!(
+            slot.stats(),
+            FrameStats {
+                dropped_stale_frames: 2,
+                last_frame_age_ms: Some(15),
+            }
+        );
+        assert!(slot.take(t0 + Duration::from_millis(50)).is_none());
+
+        // Discard on close keeps last_frame_age_ms intact.
+        assert_eq!(slot.replace("frame-4", t0 + Duration::from_millis(50)), None);
+        assert_eq!(slot.take_discard(), Some("frame-4"));
+        assert_eq!(
+            slot.stats(),
+            FrameStats {
+                dropped_stale_frames: 2,
+                last_frame_age_ms: Some(15),
+            }
+        );
+    }
+
+    #[test]
+    fn vault_blackout_masks_fullscreen_crop_and_preserves_unmasked_pixels() {
+        use freefall_client_core::privacy::{CapturePlan, black_out};
+
+        let region = [100.0, 200.0, 6.0, 4.0];
+        let src = solid(6, 4, [11, 22, 33]);
+        let mut img = crop(&src, [100.0, 200.0], region).unwrap();
+        let plan = CapturePlan {
+            region,
+            keep: None,
+            windows: None,
+            hide: vec![[101.0, 201.0, 2.0, 2.0]],
+            hide_password_managers: true,
+        };
+        let hide = plan.hidden_after_grab(|| vec![[104.0, 200.0, 2.0, 2.0]]);
+        black_out(&mut img.data, img.width, img.height, 4, plan.region, &hide);
+
+        let rgb = |x: u32, y: u32| img.px(x, y)[..3].to_vec();
+        // Pre-grab vault rect (local x=1..3, y=1..3).
+        for y in 1..3 {
+            for x in 1..3 {
+                assert_eq!(rgb(x, y), vec![0, 0, 0], "pre-grab vault pixel ({x},{y})");
+            }
+        }
+        // Vault rect that opened during the grab (local x=4..6, y=0..2).
+        for y in 0..2 {
+            for x in 4..6 {
+                assert_eq!(rgb(x, y), vec![0, 0, 0], "post-grab vault pixel ({x},{y})");
+            }
+        }
+        // Unmasked pixels remain intact.
+        assert_eq!(rgb(0, 0), vec![11, 22, 33]);
+        assert_eq!(rgb(5, 3), vec![11, 22, 33]);
+    }
+
+    #[test]
+    fn vault_blackout_masks_private_composite_frames() {
+        use freefall_client_core::privacy::{CapturePlan, black_out};
+
+        let region = [0.0, 0.0, 8.0, 6.0];
+        let target_win = solid(6, 4, [200, 100, 50]);
+        let layers = [Layer {
+            image: &target_win,
+            origin: [1.0, 1.0],
+            keep: [1.0, 1.0, 6.0, 4.0],
+        }];
+        let mut img = composite(region, &layers);
+        let plan = CapturePlan {
+            region,
+            keep: Some(vec![[1.0, 1.0, 6.0, 4.0]]),
+            windows: Some(1),
+            hide: vec![[2.0, 2.0, 2.0, 2.0]],
+            hide_password_managers: true,
+        };
+        let hide = plan.hidden_after_grab(|| vec![[5.0, 1.0, 2.0, 3.0]]);
+        black_out(&mut img.data, img.width, img.height, 4, plan.region, &hide);
+
+        let rgb = |x: u32, y: u32| img.px(x, y)[..3].to_vec();
+        // Outside target window stays black.
+        assert_eq!(rgb(0, 0), vec![0, 0, 0]);
+        // Masked vault areas overlapping the target window are zeroed.
+        for y in 2..4 {
+            for x in 2..4 {
+                assert_eq!(rgb(x, y), vec![0, 0, 0], "pre-grab vault ({x},{y})");
+            }
+        }
+        for y in 1..4 {
+            for x in 5..7 {
+                assert_eq!(rgb(x, y), vec![0, 0, 0], "post-grab vault ({x},{y})");
+            }
+        }
+        // Unmasked target window pixels stay visible.
+        assert_eq!(rgb(1, 1), vec![200, 100, 50]);
+        assert_eq!(rgb(4, 4), vec![200, 100, 50]);
     }
 }
