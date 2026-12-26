@@ -166,7 +166,9 @@ def test_the_build_ships_the_client_and_the_app():
     # The client and the app (argus-app.exe); cmd.exe runs the launchers.
     assert 'foreach ($Exe in "argus-windows.exe", "argus-app.exe")' in SCRIPT
     assert '"clients\\target\\release\\$Exe"' in SCRIPT
-    assert 'foreach ($Launcher in @("argus.cmd", "argus-brain.cmd", "bin\\argus.cmd", "bin\\argus-brain.cmd"))' in SCRIPT
+    assert (
+        'foreach ($Launcher in @("argus.cmd", "argus-brain.cmd", "bin\\argus.cmd", "bin\\argus-brain.cmd"))' in SCRIPT
+    )
     assert '($Text -replace "`r?`n", "`r`n")' in SCRIPT, "launchers are written with CRLF"
 
 
@@ -181,7 +183,9 @@ def test_argus_and_brain_cmd_work_by_name_from_path():
     assert code == ["@echo off", '"%~dp0..\\argus-brain.cmd" %*']
     argus_shim = (PKG / "bin" / "argus.cmd").read_text(encoding="utf-8")
     assert argus_shim.isascii()
-    argus_code = [ln.strip() for ln in argus_shim.splitlines() if ln.strip() and not ln.strip().lower().startswith("rem")]
+    argus_code = [
+        ln.strip() for ln in argus_shim.splitlines() if ln.strip() and not ln.strip().lower().startswith("rem")
+    ]
     assert argus_code == ["@echo off", '"%~dp0..\\argus.cmd" %*']
     brain = (PKG / "argus-brain.cmd").read_text(encoding="utf-8")
     assert '"%~dp0brain\\python\\python.exe" -I -B -m' in brain, (
