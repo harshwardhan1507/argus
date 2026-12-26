@@ -1,0 +1,45 @@
+# Protocol schema validation, only when the protocol or its test changes.
+name: Schema
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "protocol/**"
+      - "tests/test_protocol_spec.py"
+  pull_request:
+    paths:
+      - "protocol/**"
+      - "tests/test_protocol_spec.py"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: schema-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  schema:
+    name: schema
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Protocol schema and its examples validate; brain frames match it
+        run: |
+          python -m pip install --disable-pip-version-check -e ".[dev]"
+          python -m pytest -p no:cacheprovider tests/test_protocol_spec.py
