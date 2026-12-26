@@ -4,7 +4,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 RELEASES = "https://github.com/harshwardhan1507/argus/releases"
-INSTALLER = "Freefall-windows-x64.msi"
+INSTALLER = "ARGUS-windows-x64.msi"
 
 
 def test_the_install_section_names_the_official_downloads():

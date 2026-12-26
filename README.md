@@ -16,8 +16,8 @@
 Get the Windows MSI and its `SHA256SUMS` from the same [A.R.G.U.S. release](https://github.com/harshwardhan1507/argus/releases). Compare the published hash with the hash of the downloaded MSI before installing:
 
 ```powershell
-Get-FileHash Freefall-windows-x64.msi -Algorithm SHA256
-Select-String -Path SHA256SUMS -Pattern Freefall-windows-x64.msi
+Get-FileHash ARGUS-windows-x64.msi -Algorithm SHA256
+Select-String -Path SHA256SUMS -Pattern ARGUS-windows-x64.msi
 ```
 
 The release workflow prepares an SBOM and build provenance for the release files. See [Security](SECURITY.md) for reporting and download guidance.
