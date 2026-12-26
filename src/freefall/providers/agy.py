@@ -1,14 +1,4 @@
-"""Persistent Antigravity (`agy`) CLI provider using verified bidirectional NDJSON.
-
-Verified protocol on this machine:
-  Launch: `agy --input-format stream-json --output-format stream-json --disable-slash-commands --effort low`
-  Input:  `{"event":"user","message":{"role":"user","content":"..."}}` (one line per turn)
-  Output: `init` -> `step_update` (`agent_response` `text_delta`) -> `result` (`SUCCESS`/`ERROR`, `usage`)
-
-Measured benefit (same machine):
-  Cold single-shot `--print`: ~19.22 s per turn
-  Persistent warm session:    turn 2 TTFT ~2.67 s, total ~2.90 s (17,382 cached tokens)
-"""
+"""Run a warm Antigravity planner with a structured final result per turn."""
 
 from __future__ import annotations
 
@@ -16,12 +6,15 @@ import asyncio
 import atexit
 import json
 import os
+import re
 import shutil
 import tempfile
 import time
+from contextlib import suppress
 from pathlib import Path
 from typing import AsyncIterator, Sequence
 
+from ..commands import Command, parse_line
 from ..config import Config
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
 
@@ -29,8 +22,54 @@ _INIT_S = 25
 _FIRST_RESPONSE_S = 35
 _STREAM_IDLE_S = 20
 _TOTAL_TURN_S = 85
+_KEEP_ALIVE_S = 180
+_CLOSE_S = 2
+_MAX_PLAN_LINES = 64
+_MAX_LINE_CHARS = 4096
 
 _DEFAULT_MODEL_NAMES = frozenset({"", "default", "auto"})
+_PLAN_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "lines": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": _MAX_PLAN_LINES,
+            "items": {"type": "string", "maxLength": _MAX_LINE_CHARS},
+        },
+    },
+    "required": ["lines"],
+    "additionalProperties": False,
+}
+
+
+def _validated_lines(response: object) -> str:
+    """Validate the plan envelope and syntax before handing lines to the brain."""
+    if not isinstance(response, str):
+        raise ProviderError("Antigravity returned an invalid structured plan")
+    try:
+        plan = json.loads(response)
+    except (ValueError, RecursionError) as exc:
+        raise ProviderError("Antigravity returned an invalid structured plan") from exc
+    if not isinstance(plan, dict) or plan.keys() != {"lines"}:
+        raise ProviderError("Antigravity returned an invalid structured plan")
+    lines = plan["lines"]
+    if not isinstance(lines, list) or not 1 <= len(lines) <= _MAX_PLAN_LINES:
+        raise ProviderError("Antigravity returned an invalid number of plan lines")
+    for index, line in enumerate(lines, start=1):
+        if (
+            not isinstance(line, str)
+            or not 1 <= len(line) <= _MAX_LINE_CHARS
+            or line.splitlines() != [line]
+            or any(ord(char) < 32 and char != "\t" for char in line)
+        ):
+            raise ProviderError(f"Antigravity plan line {index} is invalid")
+        # Printed element numbers only establish syntax here. The brain validates
+        # each reference against the actual table and current frame before acting.
+        refs = {int(n): {} for n in re.findall(r"#([0-9]{1,6})\b", line)}
+        if not isinstance(parse_line(line, elements=refs), Command):
+            raise ProviderError(f"Antigravity plan line {index} is invalid")
+    return "\n".join(lines) + "\n"
 
 
 def find_agy_bin(config: Config | None = None) -> Path:
@@ -76,9 +115,8 @@ def _format_prompt(messages: Sequence[Message], frame_paths: Sequence[Path], fir
     parts: list[str] = []
     if first_turn:
         parts.append(
-            "You are acting as the Freefall desktop brain. "
-            "Follow the instructions below and output ONLY the exact Freefall command lines for this turn "
-            "(no markdown fences, no commentary)."
+            'You are the ARGUS desktop planner. Return a JSON object with a "lines" array '
+            "containing one exact Freefall command line per string. Do not execute the plan yourself."
         )
         for msg in messages:
             content = (msg.content or "").strip()
@@ -88,7 +126,7 @@ def _format_prompt(messages: Sequence[Message], frame_paths: Sequence[Path], fir
         # Subsequent turn: send only the latest user context + concise reminder.
         user_msgs = [m.content.strip() for m in messages if m.role == "user" and (m.content or "").strip()]
         latest = user_msgs[-1] if user_msgs else ""
-        parts.append("Next turn (output ONLY Freefall command lines, no markdown):")
+        parts.append('Next turn: return the JSON object with the exact command lines in "lines".')
         if latest:
             parts.append(latest)
 
@@ -101,7 +139,7 @@ def _format_prompt(messages: Sequence[Message], frame_paths: Sequence[Path], fir
 
 
 class _PersistentSession:
-    """Holds one long-lived `agy --input-format stream-json` subprocess per loop."""
+    """Own a single headless conversation and dispose of it after inactivity."""
 
     def __init__(self, binary: Path, model: str, scratch_dir: Path) -> None:
         self.binary = binary
@@ -112,9 +150,28 @@ class _PersistentSession:
         self.turns = 0
         self.init_ms: float = 0.0
         self.last_system_prompt: str = ""
+        self._idle: asyncio.TimerHandle | None = None
 
     def alive(self) -> bool:
         return self.proc is not None and self.proc.returncode is None
+
+    def cancel_idle(self) -> None:
+        if self._idle is not None:
+            self._idle.cancel()
+            self._idle = None
+
+    def keep_warm(self) -> None:
+        self.cancel_idle()
+        self._idle = asyncio.get_running_loop().call_later(_KEEP_ALIVE_S, self._idle_elapsed, self.proc)
+
+    def _idle_elapsed(self, proc: asyncio.subprocess.Process | None) -> None:
+        self._idle = None
+        asyncio.create_task(self._finish_idle(proc))
+
+    async def _finish_idle(self, proc: asyncio.subprocess.Process | None) -> None:
+        async with self.lock:
+            if self.proc is proc and self._idle is None:
+                await self.reset(graceful=True)
 
     async def ensure_started(self) -> None:
         if self.alive():
@@ -131,6 +188,23 @@ class _PersistentSession:
 
     async def _start(self) -> None:
         t0 = time.monotonic()
+        self.scratch_dir.mkdir(parents=True, exist_ok=True)
+        _SESSIONS.add(self)
+        settings = {
+            "agentMode": "",
+            "toolPermission": "strict",
+            "permissions": {
+                "allow": [f"read_file({self.scratch_dir})"],
+                "deny": [
+                    "write_file(*)",
+                    "command(*)",
+                    "unsandboxed(*)",
+                    "read_url(*)",
+                    "execute_url(*)",
+                    "mcp(*)",
+                ],
+            },
+        }
         args = [
             str(self.binary),
             "--input-format",
@@ -138,10 +212,15 @@ class _PersistentSession:
             "--output-format",
             "stream-json",
             "--disable-slash-commands",
+            "--no-server",
             "--effort",
             "low",
-            "--add-dir",
-            str(self.scratch_dir),
+            "--print-timeout",
+            f"{_TOTAL_TURN_S}s",
+            "--json-schema",
+            json.dumps(_PLAN_SCHEMA),
+            "--settings",
+            json.dumps(settings),
         ]
         if self.model.lower() not in _DEFAULT_MODEL_NAMES:
             args.extend(["--model", self.model])
@@ -154,6 +233,7 @@ class _PersistentSession:
                 stderr=asyncio.subprocess.DEVNULL,
                 limit=1024 * 1024,
                 creationflags=creationflags,
+                cwd=self.scratch_dir,
             )
         except FileNotFoundError as exc:
             raise ProviderError(f"agy CLI executable not found at {self.binary}") from exc
@@ -197,24 +277,43 @@ class _PersistentSession:
                 except ProcessLookupError:
                     pass
 
-    async def reset(self) -> None:
+    async def reset(self, *, graceful: bool = False) -> None:
+        self.cancel_idle()
         proc, self.proc = self.proc, None
-        if proc is not None:
-            try:
-                if proc.returncode is None:
-                    proc.kill()
-            except ProcessLookupError:
-                pass
-            await proc.communicate()
         self.turns = 0
         self.last_system_prompt = ""
+        reaper = None
+        try:
+            if proc is not None:
+                reaper = asyncio.create_task(proc.communicate())
+                if graceful:
+                    try:
+                        async with asyncio.timeout(_CLOSE_S / 2):
+                            await asyncio.shield(reaper)
+                        return
+                    except (TimeoutError, OSError):
+                        pass
+                if proc.returncode is None:
+                    with suppress(ProcessLookupError):
+                        proc.kill()
+                with suppress(TimeoutError, OSError):
+                    async with asyncio.timeout(_CLOSE_S):
+                        await reaper
+        finally:
+            if proc is not None and proc.returncode is None:
+                with suppress(ProcessLookupError):
+                    proc.kill()
+            if reaper is not None and not reaper.done():
+                reaper.cancel()
+            _SESSIONS.discard(self)
+            shutil.rmtree(self.scratch_dir, ignore_errors=True)
 
 
-_SESSIONS: dict[tuple[int, str, str], _PersistentSession] = {}
+_SESSIONS: set[_PersistentSession] = set()
 
 
 def _cleanup_all() -> None:
-    for sess in list(_SESSIONS.values()):
+    for sess in list(_SESSIONS):
         sess.stop_sync()
         shutil.rmtree(sess.scratch_dir, ignore_errors=True)
     _SESSIONS.clear()
@@ -236,6 +335,7 @@ class AgyProvider:
         self.timing: StreamTiming | None = None
         self._bin = find_agy_bin(self.config)
         self._scratch: Path | None = None
+        self._sessions: dict[asyncio.AbstractEventLoop, _PersistentSession] = {}
         self.last_init_ms: float = 0.0
         self.last_cache_read_tokens: int = 0
 
@@ -244,30 +344,30 @@ class AgyProvider:
         return f"agy:{self.model or 'default'}"
 
     def _session(self) -> _PersistentSession:
-        loop_id = id(asyncio.get_running_loop())
-        key = (loop_id, str(self._bin), self.model)
-        sess = _SESSIONS.get(key)
+        loop = asyncio.get_running_loop()
+        sess = self._sessions.get(loop)
         if sess is None:
             scratch = self._scratch or Path(tempfile.mkdtemp(prefix="freefall-agy-"))
             sess = _PersistentSession(self._bin, self.model, scratch)
-            _SESSIONS[key] = sess
+            self._sessions[loop] = sess
         return sess
 
     async def warmup(self) -> float:
         """Start the persistent `agy` subprocess early so turn 1 skips init overhead."""
         sess = self._session()
         async with sess.lock:
+            sess.cancel_idle()
             await sess.ensure_started()
+            sess.keep_warm()
             self.last_init_ms = sess.init_ms
             return sess.init_ms
 
     async def aclose(self) -> None:
         """Close the session when its caller owns a dedicated event loop."""
-        key = (id(asyncio.get_running_loop()), str(self._bin), self.model)
-        if (sess := _SESSIONS.pop(key, None)) is not None:
+        loop = asyncio.get_running_loop()
+        if (sess := self._sessions.get(loop)) is not None:
             async with sess.lock:
-                await sess.reset()
-            shutil.rmtree(sess.scratch_dir, ignore_errors=True)
+                await sess.reset(graceful=True)
 
     async def stream(
         self,
@@ -283,135 +383,108 @@ class AgyProvider:
         del tools, temperature, max_tokens, stop
         all_frames = images or frames
         t0 = time.monotonic()
-        self.timing = StreamTiming(request_start=t0)
 
         sess = self._session()
-        turn_dir = sess.scratch_dir / f"turn_{time.time_ns()}"
-        frame_paths: list[Path] = []
-        if all_frames:
-            turn_dir.mkdir(parents=True, exist_ok=True)
-            for idx, frame in enumerate(all_frames[-3:], 1):
-                fp = turn_dir / f"frame_{idx}.jpg"
-                fp.write_bytes(frame.jpeg)
-                frame_paths.append(fp)
+        async with sess.lock:
+            self.timing = StreamTiming(request_start=t0)
+            self.last_cache_read_tokens = 0
+            sess.cancel_idle()
+            turn_dir = sess.scratch_dir / f"turn_{time.time_ns()}"
+            try:
+                sys_prompt = "\n".join(m.content or "" for m in messages if m.role == "system")
+                if sess.turns and sys_prompt != sess.last_system_prompt:
+                    await sess.reset()
+                await sess.ensure_started()
+                self.last_init_ms = sess.init_ms
+                self.timing.mark_headers()
 
+                frame_paths = []
+                if all_frames:
+                    turn_dir.mkdir(parents=True, exist_ok=True)
+                    for idx, frame in enumerate(all_frames[-3:], 1):
+                        fp = turn_dir / f"frame_{idx}.jpg"
+                        fp.write_bytes(frame.jpeg)
+                        frame_paths.append(fp)
+                prompt = _format_prompt(messages, frame_paths, first_turn=sess.turns == 0)
+                response = await self._request(sess, prompt)
+                self.timing.mark_token()
+                self.timing.mark_done()
+                sess.turns += 1
+                sess.last_system_prompt = sys_prompt
+                sess.keep_warm()
+            except BaseException:
+                await sess.reset()
+                raise
+            finally:
+                shutil.rmtree(turn_dir, ignore_errors=True)
+
+        # JSON schema constrains the final result, not the intermediate deltas.
+        # A failed or cancelled stream must never execute even part of a plan.
+        yield response
+
+    async def _request(self, sess: _PersistentSession, prompt: str) -> str:
+        assert sess.proc is not None and sess.proc.stdin is not None and sess.proc.stdout is not None
+        loop = asyncio.get_running_loop()
+        total_deadline = loop.time() + _TOTAL_TURN_S
+        response_deadline = loop.time() + _FIRST_RESPONSE_S
+        msg_line = json.dumps({"event": "user", "message": {"role": "user", "content": prompt}}) + "\n"
         try:
-            async with sess.lock:
-                completed = False
-                try:
-                    await sess.ensure_started()
-                    self.last_init_ms = sess.init_ms
-                    self.timing.mark_headers()
+            sess.proc.stdin.write(msg_line.encode("utf-8"))
+            async with asyncio.timeout_at(min(total_deadline, response_deadline)):
+                await sess.proc.stdin.drain()
+        except TimeoutError as exc:
+            raise ProviderError("Antigravity timed out accepting the request over NDJSON") from exc
+        except OSError as exc:
+            raise ProviderError("Antigravity closed its input before accepting the request") from exc
 
-                    sys_prompt = "\n".join(m.content or "" for m in messages if m.role == "system")
-                    first_turn = sess.turns == 0 or (sys_prompt and sys_prompt != sess.last_system_prompt)
-                    prompt_text = _format_prompt(messages, frame_paths, first_turn=first_turn)
+        saw_delta = False
+        while True:
+            try:
+                async with asyncio.timeout_at(min(total_deadline, response_deadline)):
+                    raw = await sess.proc.stdout.readline()
+            except TimeoutError as exc:
+                if total_deadline <= response_deadline:
+                    message = "Antigravity total response timed out"
+                elif saw_delta:
+                    message = "Antigravity response streaming stalled"
+                else:
+                    message = "Antigravity first response timed out"
+                raise ProviderError(message) from exc
+            except ValueError as exc:
+                raise ProviderError("Antigravity NDJSON response exceeded the supported line size") from exc
+            if not raw:
+                raise ProviderError("Antigravity closed its output before returning a plan")
+            try:
+                event = json.loads(raw)
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(event, dict):
+                continue
+            if event.get("event") == "step_update":
+                update = event.get("step_update")
+                if isinstance(update, dict) and update.get("step_type") == "agent_response":
+                    delta = update.get("text_delta")
+                    if isinstance(delta, str) and delta:
+                        saw_delta = True
+                        response_deadline = loop.time() + _STREAM_IDLE_S
+            elif event.get("event") == "result":
+                return self._read_plan(event.get("result"))
 
-                    # Write very large prompts to a file inside the authorized scratch directory.
-                    if len(prompt_text) > 12_000:
-                        turn_dir.mkdir(parents=True, exist_ok=True)
-                        pf = turn_dir / "prompt.txt"
-                        pf.write_text(prompt_text, encoding="utf-8")
-                        payload_text = (
-                            f"Read {pf} using view_file and output ONLY the exact Freefall command lines "
-                            "(no markdown fences, no commentary)."
-                        )
-                    else:
-                        payload_text = prompt_text
-
-                    assert sess.proc is not None and sess.proc.stdin is not None and sess.proc.stdout is not None
-                    msg_line = (
-                        json.dumps({"event": "user", "message": {"role": "user", "content": payload_text}}) + "\n"
-                    )
-                    sess.proc.stdin.write(msg_line.encode("utf-8"))
-                    submitted = asyncio.get_running_loop().time()
-                    total_deadline = submitted + _TOTAL_TURN_S
-                    response_deadline = submitted + _FIRST_RESPONSE_S
-                    try:
-                        async with asyncio.timeout_at(response_deadline):
-                            await sess.proc.stdin.drain()
-                    except TimeoutError as exc:
-                        raise ProviderError("Antigravity timed out accepting the request over NDJSON") from exc
-
-                    emitted_any = False
-                    final_response = ""
-                    final_error = ""
-
-                    while True:
-                        deadline = min(total_deadline, response_deadline)
-                        try:
-                            async with asyncio.timeout_at(deadline):
-                                raw = await sess.proc.stdout.readline()
-                        except TimeoutError as exc:
-                            if total_deadline <= response_deadline:
-                                message = "Antigravity total response timed out"
-                            elif emitted_any:
-                                message = "Antigravity response streaming stalled"
-                            else:
-                                message = "Antigravity first response timed out"
-                            raise ProviderError(message) from exc
-                        except ValueError as exc:
-                            raise ProviderError("Antigravity NDJSON response exceeded the supported line size") from exc
-                        if not raw:
-                            final_error = "agy persistent session closed unexpectedly"
-                            break
-                        line = raw.decode("utf-8", errors="replace").strip()
-                        if not line:
-                            continue
-                        try:
-                            event = json.loads(line)
-                        except json.JSONDecodeError:
-                            continue
-
-                        if not isinstance(event, dict):
-                            continue
-                        kind = event.get("event")
-                        if kind == "step_update":
-                            su = event.get("step_update") or {}
-                            if isinstance(su, dict) and su.get("step_type") == "agent_response":
-                                delta = su.get("text_delta") or ""
-                                if isinstance(delta, str) and delta:
-                                    if not emitted_any:
-                                        self.timing.mark_token()
-                                    emitted_any = True
-                                    response_deadline = asyncio.get_running_loop().time() + _STREAM_IDLE_S
-                                    yield delta
-                        elif kind == "result":
-                            res = event.get("result") or {}
-                            if not isinstance(res, dict):
-                                raise ProviderError("Antigravity returned an invalid NDJSON result")
-                            status = str(res.get("status") or "").upper()
-                            final_response = str(res.get("response") or "")
-                            usage = res.get("usage") or {}
-                            if not isinstance(usage, dict):
-                                usage = {}
-                            if isinstance(usage.get("input_tokens"), int):
-                                self.timing.input_tokens = usage["input_tokens"]
-                            if isinstance(usage.get("output_tokens"), int):
-                                self.timing.output_tokens = usage["output_tokens"]
-                            if isinstance(usage.get("cache_read_tokens"), int):
-                                self.last_cache_read_tokens = usage["cache_read_tokens"]
-                            self.timing.mark_done()
-                            if status and status != "SUCCESS":
-                                final_error = str(res.get("error") or f"agy returned status {status}")
-                            completed = not final_error
-                            break
-
-                    if final_error:
-                        raise ProviderError(f"agy CLI error: {final_error}")
-
-                    sess.turns += 1
-                    if first_turn:
-                        sess.last_system_prompt = sys_prompt
-                    if not emitted_any and final_response:
-                        self.timing.mark_token()
-                        yield final_response
-                finally:
-                    if not completed:
-                        # Finish cleanup while still holding the turn lock.
-                        await sess.reset()
-        finally:
-            shutil.rmtree(turn_dir, ignore_errors=True)
+    def _read_plan(self, result: object) -> str:
+        if not isinstance(result, dict):
+            raise ProviderError("Antigravity returned an invalid NDJSON result")
+        if result.get("status") != "SUCCESS":
+            raise ProviderError("Antigravity could not complete the planning turn")
+        plan = _validated_lines(result.get("response"))
+        usage = result.get("usage")
+        if isinstance(usage, dict) and self.timing is not None:
+            if isinstance(usage.get("input_tokens"), int):
+                self.timing.input_tokens = usage["input_tokens"]
+            if isinstance(usage.get("output_tokens"), int):
+                self.timing.output_tokens = usage["output_tokens"]
+            if isinstance(usage.get("cache_read_tokens"), int):
+                self.last_cache_read_tokens = usage["cache_read_tokens"]
+        return plan
 
 
 def create(model: str, config: Config) -> AgyProvider:

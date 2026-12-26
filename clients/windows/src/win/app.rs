@@ -7,8 +7,11 @@
 //! - Worker thread owning the brain session, WASAPI push-to-talk, local SAPI
 //!   spoken replies, Guide ink overlay, and action confirmation pill.
 
+#[path = "live_session.rs"]
+mod live_session;
+
 use std::cell::RefCell;
-use std::net::{SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -57,10 +60,11 @@ use crate::cursor_mask::{CURSOR_ALPHA, CURSOR_H, CURSOR_OUTLINE, CURSOR_TIP_X, C
 use crate::fsm::{AgentState, CommandRecord, StateMachine};
 use crate::jarvis::{self, ActionKind};
 use crate::motion::{BezierTrajectory, MotionMetrics, Point2, window_ack_point};
+use crate::router;
 use crate::settings_ui::{self, SettingsServer, UiAction, UiSnapshot};
 use crate::win::{self, voice};
 use serde_json::{Value, json};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// Live microphone RMS energy pushed directly from WASAPI `record()` (zero LLM latency).
@@ -452,8 +456,8 @@ fn write_key(env: &str, key: &str) -> Result<(), String> {
 
 // ------------------------------------------------------------------- the brain
 
-fn brain_up() -> bool {
-    let addr = SocketAddr::from(([127, 0, 0, 1], app::BRAIN_PORT));
+fn brain_up(port: u16) -> bool {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
     TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok()
 }
 
@@ -461,6 +465,7 @@ struct Brain {
     child: Child,
     job: HANDLE,
     token: String,
+    port: u16,
 }
 
 impl Brain {
@@ -497,23 +502,31 @@ pub(super) fn kill_on_close_job() -> Result<HANDLE, String> {
     }
 }
 
-fn ensure_brain(settings: &Settings, ui: &dyn Fn(ToUi)) -> Result<Option<Brain>, String> {
-    if brain_up() {
-        return Err("Port 8765 is already in use. Close the other ARGUS or Freefall brain and retry.".into());
+fn ensure_brain(model: &str, port: u16) -> Result<Brain, String> {
+    if brain_up(port) {
+        return Err(format!(
+            "Port {port} is already in use. Close the other ARGUS or Freefall brain and retry."
+        ));
     }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let (python, args) = app::brain_launch(&exe, &settings.model, &|k| std::env::var(k).ok(), &|p| p.exists())
+    let (python, args) = app::brain_launch(&exe, model, &|k| std::env::var(k).ok(), &|p| p.exists())
         .ok_or("No brain found. Install ARGUS or set FREEFALL_PYTHON to a Python with the brain.")?;
-    ui(ToUi::Status("Starting brain…".into()));
     use std::os::windows::process::CommandExt;
     let token = owner::random_hex()?;
     let mut cmd = Command::new(&python);
     cmd.args(args);
+    cmd.args(["--port", &port.to_string(), "--only-named-hosted"]);
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     cmd.env(owner::TOKEN_ENV, &token);
     // The app owns microphone capture and sends only the recognized text to this brain.
     cmd.env("FREEFALL_STT", "off");
-    if let Some(env) = app::key_env(&settings.model)
+    if router::gemini_spec(model, "gemini-live") {
+        cmd.env(
+            "FREEFALL_GEMINI_BASE_URL",
+            "https://generativelanguage.googleapis.com/v1beta",
+        );
+    }
+    if let Some(env) = app::key_env(model)
         && let Some(key) = read_key(env)
     {
         cmd.env(env, key);
@@ -529,14 +542,19 @@ fn ensure_brain(settings: &Settings, ui: &dyn Fn(ToUi)) -> Result<Option<Brain>,
             return Err(format!("brain: {e}"));
         }
     };
-    let mut brain = Brain { child, job, token };
+    let mut brain = Brain {
+        child,
+        job,
+        token,
+        port,
+    };
     use std::os::windows::io::AsRawHandle;
     unsafe { AssignProcessToJobObject(job, HANDLE(brain.child.as_raw_handle())) }
         .map_err(|e| format!("brain job: {e}"))?;
     let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
-        if brain_up() {
-            return Ok(Some(brain));
+        if brain_up(port) {
+            return Ok(brain);
         }
         if let Ok(Some(status)) = brain.child.try_wait() {
             return Err(format!("The brain stopped at start ({status})."));
@@ -544,6 +562,16 @@ fn ensure_brain(settings: &Settings, ui: &dyn Fn(ToUi)) -> Result<Option<Brain>,
         std::thread::sleep(Duration::from_millis(200));
     }
     Err("The brain did not start within 30 s.".into())
+}
+
+fn brain_port(primary: bool) -> Result<u16, String> {
+    if primary {
+        return Ok(app::BRAIN_PORT);
+    }
+    TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .and_then(|listener| listener.local_addr())
+        .map(|address| address.port())
+        .map_err(|e| format!("Could not allocate a loopback brain port: {e}"))
 }
 
 // ------------------------------------------------------------------ the worker
@@ -558,7 +586,7 @@ fn resolve_target(s: &Settings, _front: Option<isize>) -> Result<Option<(TargetB
     Ok(Some((win::find_target(private)?, private.to_string())))
 }
 
-fn worker(rx: Receiver<ToWorker>, ui: impl Fn(ToUi) + Clone + 'static, mut settings: Settings) {
+fn worker(rx: Receiver<ToWorker>, ui: impl Fn(ToUi) + Clone + Send + Sync + 'static, mut settings: Settings) {
     if let Err(e) = win::init() {
         return ui(ToUi::Line(e));
     }
@@ -570,9 +598,12 @@ fn worker(rx: Receiver<ToWorker>, ui: impl Fn(ToUi) + Clone + 'static, mut setti
             )));
         }
     };
-    let mut brain: Option<Brain> = None;
+    let mut brains: HashMap<String, Brain> = HashMap::new();
     let mut client: Option<Client<WsTransport>> = None;
+    let mut client_model = String::new();
     let mut active: Option<(u64, Arc<AtomicBool>)> = None;
+    let mut fallback = None;
+    let mut retry = None;
     let scope = std::rc::Rc::new(RefCell::new((0, Arc::new(AtomicBool::new(false)))));
     let mut bound = None;
     let mut task_id: Option<Value> = None;
@@ -582,26 +613,31 @@ fn worker(rx: Receiver<ToWorker>, ui: impl Fn(ToUi) + Clone + 'static, mut setti
     let update = |id, update| ui(ToUi::Request { id, update });
 
     let connect = |settings: &Settings,
-                   brain: &mut Option<Brain>,
+                   model: &str,
+                   brains: &mut HashMap<String, Brain>,
                    target: Option<&(TargetBinding, String)>,
                    id: u64,
-                   cancel: &Arc<AtomicBool>|
+                   cancel: &Arc<AtomicBool>,
+                   live: bool|
      -> Result<Client<WsTransport>, String> {
-        if brain.as_mut().is_none_or(Brain::exited) {
+        if brains.get_mut(model).is_none_or(Brain::exited) {
+            brains.remove(model);
             update(id, RequestUpdate::Stage("brain_starting"));
-            *brain = ensure_brain(settings, &|_| {})?;
+            brains.insert(model.into(), ensure_brain(model, brain_port(model == settings.model)?)?);
         }
+        let brain = &brains[model];
         let mut cfg = ClientConfig::new(crate::CLIENT_NAME);
-        cfg.mode = settings.mode;
-        cfg.drive_consent = settings.drive_allowed && settings.mode == Mode::Drive;
+        cfg.mode = if live { Mode::DryRun } else { settings.mode };
+        cfg.drive_consent = !live && settings.drive_allowed && settings.mode == Mode::Drive;
         cfg.confirm = ConfirmPolicy::Ask;
-        cfg.owner_token = brain.as_ref().map(|brain| brain.token.clone());
+        cfg.owner_token = Some(brain.token.clone());
         if cancel.load(Ordering::Acquire) {
             return Err("Request cancelled".into());
         }
         update(id, RequestUpdate::Stage("connecting"));
         let ipc_timeout = Duration::from_secs(5);
-        let t = WsTransport::connect_with(app::BRAIN_URL, ipc_timeout, ipc_timeout)
+        let brain_url = format!("ws://127.0.0.1:{}/v1/session", brain.port);
+        let t = WsTransport::connect_with(&brain_url, ipc_timeout, ipc_timeout)
             .map_err(|e| format!("Brain IPC connection failed: {e}"))?;
         let backends = win::backends(target.map(|(b, _)| *b), settings.mode == Mode::Background)?;
         if let Some((binding, name)) = target {
@@ -650,8 +686,17 @@ fn worker(rx: Receiver<ToWorker>, ui: impl Fn(ToUi) + Clone + 'static, mut setti
         let created = c
             .start(Duration::from_secs(5))
             .map_err(|e| format!("Brain IPC handshake failed: {e}"))?;
-        let recipients = disclosure::recipients(&created, &disclosure::env_base_url);
-        let text = app::disclosure(&disclosure::line(&created, &disclosure::env_base_url));
+        let (recipients, text) = if live {
+            (
+                vec!["Google Gemini Live microphone audio".into()],
+                "ARGUS will stream your microphone to Google Gemini Live for this voice turn. No screen frames are sent, and this mode cannot post desktop input. Stop ends the stream. Continue?".to_string(),
+            )
+        } else {
+            (
+                disclosure::recipients(&created, &disclosure::env_base_url),
+                app::disclosure(&disclosure::line(&created, &disclosure::env_base_url)),
+            )
+        };
         let ask = ui.clone();
         let cancelled = cancel.clone();
         let mut gate = consent::Gate::new(
@@ -695,7 +740,9 @@ fn worker(rx: Receiver<ToWorker>, ui: impl Fn(ToUi) + Clone + 'static, mut setti
             }
             active = None;
         }
-        let msg = if active.is_some() {
+        let msg = if retry.is_some() {
+            retry.take()
+        } else if active.is_some() {
             match rx.try_recv() {
                 Ok(msg) => Some(msg),
                 Err(mpsc::TryRecvError::Empty) => None,
@@ -714,10 +761,10 @@ fn worker(rx: Receiver<ToWorker>, ui: impl Fn(ToUi) + Clone + 'static, mut setti
         match msg {
             Some(ToWorker::Quit) => break,
             Some(ToWorker::Warmup) => {
-                if brain.as_mut().is_none_or(Brain::exited)
-                    && let Ok(started) = ensure_brain(&settings, &|_| {})
+                if brains.get_mut(&settings.model).is_none_or(Brain::exited)
+                    && let Ok(started) = ensure_brain(&settings.model, app::BRAIN_PORT)
                 {
-                    brain = started;
+                    brains.insert(settings.model.clone(), started);
                 }
             }
             Some(ToWorker::Target(h)) => front = h,
@@ -726,6 +773,7 @@ fn worker(rx: Receiver<ToWorker>, ui: impl Fn(ToUi) + Clone + 'static, mut setti
                 text,
                 pointer,
                 cancel,
+                model_override,
             }) => {
                 if active.take().is_some()
                     && let Some(mut c) = client.take()
@@ -736,13 +784,25 @@ fn worker(rx: Receiver<ToWorker>, ui: impl Fn(ToUi) + Clone + 'static, mut setti
                 if cancel.load(Ordering::Acquire) {
                     continue;
                 }
+                let route = router::remote(&text, &settings.model, &settings.fast_model);
+                fallback = route
+                    .fallback
+                    .filter(|_| model_override.is_none())
+                    .map(|model| ToWorker::Task {
+                        id,
+                        text: text.clone(),
+                        pointer,
+                        cancel: cancel.clone(),
+                        model_override: Some(model.to_string()),
+                    });
+                let model = model_override.as_deref().unwrap_or(route.model);
                 let result = (|| {
                     let target = resolve_target(&settings, front)?;
                     let binding = target.as_ref().map(|(binding, _)| *binding);
                     *scope.borrow_mut() = (id, cancel.clone());
                     let mut c = match client.take() {
-                        Some(c) if bound == binding => c,
-                        _ => connect(&settings, &mut brain, target.as_ref(), id, &cancel)?,
+                        Some(c) if bound == binding && client_model == model => c,
+                        _ => connect(&settings, model, &mut brains, target.as_ref(), id, &cancel, false)?,
                     };
                     bound = binding;
                     c.set_cancel_flag(cancel.clone());
@@ -759,12 +819,42 @@ fn worker(rx: Receiver<ToWorker>, ui: impl Fn(ToUi) + Clone + 'static, mut setti
                 match result {
                     Ok(Some(c)) => {
                         client = Some(c);
+                        client_model = model.to_string();
                         active = Some((id, cancel));
                         last_frame = Instant::now();
                         update(id, RequestUpdate::Stage("request_submitted"));
                     }
                     Ok(None) => {}
                     Err(e) => update(id, RequestUpdate::Failed(e)),
+                }
+            }
+            Some(ToWorker::Live { id, cancel, playback }) => {
+                // Live uses a fresh voice-only session, never the previous
+                // desktop session containing screen frames or queued commands.
+                client = None;
+                active = None;
+                fallback = None;
+                let result = (|| {
+                    let model = settings.live_model.as_str();
+                    if cancel.load(Ordering::Acquire) || !router::gemini_spec(model, "gemini-live") {
+                        return Err("Configure a Gemini Live model before streaming microphone audio".into());
+                    }
+                    *scope.borrow_mut() = (id, cancel.clone());
+                    let mut c = connect(&settings, model, &mut brains, None, id, &cancel, true)?;
+                    c.set_cancel_flag(cancel.clone());
+                    update(id, RequestUpdate::Stage("live_starting"));
+                    let post = ui.clone();
+                    let report = Arc::new(move |event| post(ToUi::Voice { id, event }));
+                    live_session::run(&mut c, &settings, cancel.clone(), playback, report)
+                })();
+                if !cancel.load(Ordering::Acquire) {
+                    update(
+                        id,
+                        match result {
+                            Ok(()) => RequestUpdate::Done("Gemini Live voice turn".into()),
+                            Err(e) => RequestUpdate::Failed(e),
+                        },
+                    );
                 }
             }
             Some(ToWorker::Stop) => {
@@ -779,8 +869,11 @@ fn worker(rx: Receiver<ToWorker>, ui: impl Fn(ToUi) + Clone + 'static, mut setti
                 active = None;
             }
             Some(ToWorker::Reconfigure(next)) => {
-                if next.model != settings.model {
-                    brain = None;
+                if next.model != settings.model
+                    || next.fast_model != settings.fast_model
+                    || next.live_model != settings.live_model
+                {
+                    brains.clear();
                 }
                 settings = next;
                 client = None;
@@ -797,6 +890,25 @@ fn worker(rx: Receiver<ToWorker>, ui: impl Fn(ToUi) + Clone + 'static, mut setti
         }
         let id = *id;
         let result = c.poll_user().and_then(|_| c.pump(Duration::from_millis(50)));
+        if matches!(
+            &result,
+            Ok(Some(
+                BrainEvent::Commands(_) | BrainEvent::Say(_) | BrainEvent::ConfirmRequest(_)
+            ))
+        ) {
+            fallback = None;
+        }
+        if matches!(&result, Ok(Some(BrainEvent::Error(e))) if matches!(e.code.as_str(), "error" | "timeout"))
+            && !c.stopped()
+            && !cancel.load(Ordering::Acquire)
+            && let Some(task) = fallback.take()
+        {
+            client = None;
+            active = None;
+            retry = Some(task);
+            update(id, RequestUpdate::Stage("provider_fallback"));
+            continue;
+        }
         let end = match result {
             _ if c.stopped() => Some(RequestUpdate::Failed(
                 "Stopped: Esc pressed twice or input guard tripped".into(),
@@ -1091,6 +1203,7 @@ fn start_voice(ui: &mut Ui, test: VoiceTest, manual: bool) {
                 &cancel,
                 &*report,
                 stream.as_mut(),
+                None,
             );
             drop(audio_guard);
             let Some((pcm, pointer, heard)) = capture? else {
@@ -1852,7 +1965,10 @@ fn apply_settings(ui: &mut Ui, mut s: Settings, key: String) {
         }
     }
     if !key.is_empty() {
-        if let Some(env) = app::key_env(&s.model) {
+        if let Some(env) = app::key_env(&s.model)
+            .or_else(|| app::key_env(&s.fast_model))
+            .or_else(|| app::key_env(&s.live_model))
+        {
             match write_key(env, &key) {
                 Ok(()) => push_log(ui, format!("Key saved as {env} in Credential Manager.")),
                 Err(e) => push_log(ui, e),
@@ -1877,6 +1993,8 @@ fn apply_settings(ui: &mut Ui, mut s: Settings, key: String) {
         || !s.voice_enabled
         || !s.control_enabled
         || s.model != ui.settings.model
+        || s.fast_model != ui.settings.fast_model
+        || s.live_model != ui.settings.live_model
         || s.stt != ui.settings.stt
         || s.mode != ui.settings.mode
         || s.private != ui.settings.private
@@ -1886,6 +2004,8 @@ fn apply_settings(ui: &mut Ui, mut s: Settings, key: String) {
         }
     }
     let changed_worker_settings = s.model != ui.settings.model
+        || s.fast_model != ui.settings.fast_model
+        || s.live_model != ui.settings.live_model
         || s.stt != ui.settings.stt
         || s.mode != ui.settings.mode
         || s.private != ui.settings.private
@@ -2041,7 +2161,7 @@ fn run_fast_action(
                 if cancel.load(Ordering::Acquire) {
                     return;
                 }
-                if let Err(e) = jarvis::launch(&action) {
+                if let Err(e) = jarvis::launch(&action, || cancel.load(Ordering::Acquire)) {
                     post_fast(
                         hwnd_raw,
                         &tx,
@@ -2052,6 +2172,22 @@ fn run_fast_action(
                             tone: ArrowTone::Error,
                             hide_after_ms: 3000,
                             log: format!("Error: {e}"),
+                        },
+                    );
+                    return;
+                }
+
+                if exes.is_empty() && titles.is_empty() {
+                    post_fast(
+                        hwnd_raw,
+                        &tx,
+                        FastEvent::Finish {
+                            req_id,
+                            state: AgentState::Completed,
+                            label: format!("Open request sent for {}", action.subject),
+                            tone: ArrowTone::Idle,
+                            hide_after_ms: 1700,
+                            log: format!("Open request sent for {}", action.subject),
                         },
                     );
                     return;
@@ -2198,6 +2334,11 @@ fn stop_request(ui: &mut Ui) {
 }
 
 fn route_request(ui: &mut Ui, text: String, pointer: voice::Pointer) {
+    if let Some(answer) = jarvis::calculate(&text) {
+        request_event(ui, ToUi::Say(answer.clone()));
+        complete_request(ui, &answer);
+        return;
+    }
     if matches!(ui.settings.mode, Mode::Background | Mode::Drive)
         && ui.settings.private.trim().is_empty()
         && let Some(action) = jarvis::match_fast(&text)
@@ -2242,6 +2383,7 @@ fn route_request(ui: &mut Ui, text: String, pointer: voice::Pointer) {
             text,
             pointer,
             cancel: ui.request_cancel.clone(),
+            model_override: None,
         })
         .is_err()
     {
@@ -2268,6 +2410,30 @@ fn drain_actions(ui: &mut Ui) {
                 route_request(ui, text, None);
             }
             UiAction::ToggleTalk => toggle_talk(ui),
+            UiAction::LiveTalk => {
+                if !ui.settings.voice_enabled || !router::gemini_spec(&ui.settings.live_model, "gemini-live") {
+                    push_log(
+                        ui,
+                        "Enable microphone input and configure a Gemini Live model first.".into(),
+                    );
+                    continue;
+                }
+                let id = begin_request(ui, "voice", "", AgentState::Initializing, "Preparing Gemini Live…");
+                ui.voice_event = json!({"request_id": id});
+                ui.fsm
+                    .set_deadline(Duration::from_secs(55), "Gemini Live startup timed out");
+                if ui
+                    .worker
+                    .send(ToWorker::Live {
+                        id,
+                        cancel: ui.request_cancel.clone(),
+                        playback: ui.playback.clone(),
+                    })
+                    .is_err()
+                {
+                    fail_request(ui, "Brain worker is unavailable".into());
+                }
+            }
             UiAction::Stop => stop_request(ui),
             UiAction::VoiceTest(test) => match test.as_str() {
                 "devices" => refresh_inputs(ui.post.clone()),
@@ -2351,7 +2517,26 @@ fn drain_worker(ui: &mut Ui) {
                             Some("tts_ready" | "tts_fallback" | "tts_error" | "playback_started" | "playback_finished")
                         )) =>
             {
-                voice_update(ui, event);
+                match event["event"].as_str() {
+                    Some("live_ready") => {
+                        ui.fsm
+                            .transition(id, AgentState::Listening, Some("Gemini Live is listening"));
+                        ui.fsm
+                            .set_deadline(Duration::from_secs(75), "Gemini Live voice turn timed out");
+                        set_status(ui, "Gemini Live is listening", ArrowTone::Listening, None);
+                    }
+                    Some("live_transcript" | "live_reply") => {
+                        if let Some(text) = event["text"].as_str() {
+                            let prefix = if event["event"] == "live_transcript" {
+                                "> "
+                            } else {
+                                "Gemini Live: "
+                            };
+                            push_log(ui, format!("{prefix}{text}"));
+                        }
+                    }
+                    _ => voice_update(ui, event),
+                }
             }
             ToUi::Request { id, update } if id == ui.active_req && ui.fsm.state().is_active() => match update {
                 RequestUpdate::Stage(stage) => {
@@ -2372,6 +2557,14 @@ fn drain_worker(ui: &mut Ui) {
                         "request_submitted" => {
                             ui.fsm.transition(id, AgentState::Reasoning, None);
                             set_status(ui, "Thinking…", ArrowTone::Thinking, None);
+                        }
+                        "provider_fallback" => {
+                            set_status(ui, "Trying the primary provider…", ArrowTone::Thinking, None);
+                        }
+                        "live_starting" => {
+                            ui.fsm
+                                .set_deadline(Duration::from_secs(25), "Gemini Live startup timed out");
+                            set_status(ui, "Connecting to Gemini Live…", ArrowTone::Thinking, None);
                         }
                         _ => {}
                     }

@@ -31,6 +31,7 @@ pub mod hooks;
 pub mod jarvis;
 pub mod keys;
 pub mod motion;
+mod router;
 pub mod settings_ui;
 pub mod uia;
 pub mod voice_capture;

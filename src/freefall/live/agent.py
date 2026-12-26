@@ -61,6 +61,12 @@ Tools:
 
 If a tool fails, fix it or tell the user in a few words. If the user corrects you, follow the correction. Spelled letters ("J E V") mean that exact word."""
 
+VOICE_ONLY_PROMPT = (
+    "You are ARGUS in voice-only conversation mode. Give concise spoken answers. "
+    "You cannot see the screen or perform desktop actions. If asked to operate the desktop, "
+    "say that the user can issue the command in local voice or text mode."
+)
+
 # The shared act batch cap (src/freefall/commands.py): the brain refuses a bigger
 # batch too, so the number lives in one place.
 ACT_LINE_LIMIT = MAX_ACT_LINES
@@ -294,6 +300,7 @@ class LiveAgent:
         busy_hold_s: float = 4.0,
         burst_s: float = 2.0,
         speak: bool = False,
+        voice_only: bool = False,
     ):
         self.s = session
         self.backend = backend
@@ -312,6 +319,7 @@ class LiveAgent:
         # Spoken replies are opt-in: the model's voice goes to the client only
         # when it asked for it (live.start speak: true); transcripts always do.
         self.speak = speak
+        self.voice_only = voice_only
         self.last_voice_t = -1e9
         self.last_tool_t = -1e9
         self.trace: list[dict[str, Any]] = []
@@ -346,13 +354,17 @@ class LiveAgent:
 
     # ---------------------------------------------------------------- lifecycle
     async def start(self) -> None:
-        await self.backend.connect(LIVE_PROMPT, TOOLS)
+        if self.voice_only:
+            await self.backend.connect(VOICE_ONLY_PROMPT, ())
+        else:
+            await self.backend.connect(LIVE_PROMPT, TOOLS)
         self.metrics.started_t = self.s.clock.now()
         self.loops = [
             asyncio.create_task(self._events()),
-            asyncio.create_task(self._frames()),
             asyncio.create_task(self._audio()),
         ]
+        if not self.voice_only:
+            self.loops.append(asyncio.create_task(self._frames()))
 
     async def close(self) -> None:
         self.closed = True
@@ -511,6 +523,9 @@ class LiveAgent:
             self.trace.append({"t": round(s.clock.now(), 3), "after_close": ev.name})
             return
         if ev.kind == "tool_call":
+            if self.voice_only:
+                await self._reply(ev, {"ok": False, "error": "desktop tools are disabled in voice-only mode"})
+                return
             if ev.call_id and (ev.call_id in self._tool_tasks or ev.call_id in self._answered):
                 # The same call again (a reconnect that resends it): never a
                 # second click. A running call answers when it finishes.
@@ -587,6 +602,7 @@ class LiveAgent:
                 self.trace.append({"t": round(s.clock.now(), 3), "agent": self.agent_text[-200:]})
                 await s.emit("live.transcript", role="agent", text=self.agent_text[-400:], final=True)
             self.agent_text = ""
+            await s.emit("live.activity", who="agent", active=False)
         elif ev.kind == "usage" and ev.usage:
             self.metrics.usage.add(ev.usage)
         elif ev.kind == "error":

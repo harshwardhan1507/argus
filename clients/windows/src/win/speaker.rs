@@ -23,6 +23,110 @@ pub(super) struct Speech {
     pub report: Arc<voice::Reporter<'static>>,
 }
 
+type AudioSegment = (u32, Vec<f32>);
+const LIVE_RATE: u32 = 24_000;
+const LIVE_SEGMENT_SAMPLES: usize = LIVE_RATE as usize / 10;
+const LIVE_QUEUE_SEGMENTS: usize = 16;
+
+/// The active Live response. Each request owns its own channel and Stop
+/// signal, while both audio modes reuse the same WASAPI output and lock.
+pub(super) struct LivePlayback {
+    settings: Settings,
+    cancel: Arc<AtomicBool>,
+    playback: Arc<Mutex<()>>,
+    report: Arc<voice::Reporter<'static>>,
+    response: Option<(mpsc::SyncSender<AudioSegment>, Arc<AtomicBool>)>,
+}
+
+impl LivePlayback {
+    pub(super) fn new(
+        settings: Settings,
+        cancel: Arc<AtomicBool>,
+        playback: Arc<Mutex<()>>,
+        report: Arc<voice::Reporter<'static>>,
+    ) -> Self {
+        Self {
+            settings,
+            cancel,
+            playback,
+            report,
+            response: None,
+        }
+    }
+
+    pub(super) fn push(&mut self, pcm: &[u8]) -> Result<(), String> {
+        if self.cancel.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if pcm.is_empty() || pcm.len() % 2 != 0 {
+            return Err("Live playback needs whole PCM16 samples".into());
+        }
+        if self.response.is_none() {
+            let (tx, rx) = mpsc::sync_channel(LIVE_QUEUE_SEGMENTS);
+            let interrupt = Arc::new(AtomicBool::new(false));
+            self.response = Some((tx, Arc::clone(&interrupt)));
+            let (settings, cancel, playback, report) = (
+                self.settings.clone(),
+                Arc::clone(&self.cancel),
+                Arc::clone(&self.playback),
+                Arc::clone(&self.report),
+            );
+            std::thread::spawn(move || {
+                let request = PlaybackRequest {
+                    settings: &settings,
+                    cancel: &cancel,
+                    interrupt: Some(&interrupt),
+                    playback: &playback,
+                    report: &*report,
+                    provider: "gemini-live",
+                };
+                let result = play(rx, &request, Instant::now());
+                if !request.cancelled() {
+                    match result {
+                        Ok(()) => report(json!({"event": "playback_finished"})),
+                        Err(message) => report(json!({"event": "tts_error", "message": message})),
+                    }
+                }
+            });
+        }
+        let (tx, _) = self.response.as_ref().expect("Live playback channel");
+        for bytes in pcm.chunks(LIVE_SEGMENT_SAMPLES * 2) {
+            let samples = bytes
+                .chunks_exact(2)
+                .map(|sample| f32::from(i16::from_le_bytes([sample[0], sample[1]])) / 32768.0)
+                .collect();
+            if tx.try_send((LIVE_RATE, samples)).is_err() {
+                self.interrupt();
+                return Err("Live playback could not keep up with the response".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// A provider interruption discards only this response; the next Live
+    /// response can use a fresh channel with the same request Stop signal.
+    pub(super) fn interrupt(&mut self) {
+        if let Some((_, flag)) = self.response.take() {
+            flag.store(true, Ordering::Release);
+        }
+    }
+}
+
+struct PlaybackRequest<'a> {
+    settings: &'a Settings,
+    cancel: &'a AtomicBool,
+    interrupt: Option<&'a AtomicBool>,
+    playback: &'a Mutex<()>,
+    report: &'a voice::Reporter<'a>,
+    provider: &'static str,
+}
+
+impl PlaybackRequest<'_> {
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Acquire) || self.interrupt.is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+}
+
 struct PlaybackLease<'a> {
     _guard: MutexGuard<'a, ()>,
 }
@@ -34,10 +138,10 @@ impl Drop for PlaybackLease<'_> {
     }
 }
 
-fn acquire(request: &Speech) -> Result<Option<PlaybackLease<'_>>, String> {
+fn acquire(playback: &Mutex<()>, cancelled: impl Fn() -> bool) -> Result<Option<PlaybackLease<'_>>, String> {
     let deadline = Instant::now() + Duration::from_secs(3);
-    while !request.cancel.load(Ordering::Acquire) {
-        match request.playback.try_lock() {
+    while !cancelled() {
+        match playback.try_lock() {
             Ok(guard) => return Ok(Some(PlaybackLease { _guard: guard })),
             Err(TryLockError::Poisoned(_)) => return Err("Audio coordinator stopped".into()),
             Err(TryLockError::WouldBlock) if Instant::now() >= deadline => {
@@ -58,25 +162,25 @@ impl Drop for Output {
     }
 }
 
-fn play(segments: mpsc::Receiver<(u32, Vec<f32>)>, request: &Speech, start: Instant) -> Result<(), String> {
+fn play(segments: mpsc::Receiver<AudioSegment>, request: &PlaybackRequest<'_>, start: Instant) -> Result<(), String> {
     let _apartment = voice::apartment()?;
     let error = |err| format!("Windows speaker playback failed ({err})");
     let mut lease = None;
     let mut stream = None;
     let mut first = true;
-    while !request.cancel.load(Ordering::Acquire) {
+    while !request.cancelled() {
         let (rate, samples) = match segments.recv_timeout(Duration::from_millis(15)) {
             Ok(segment) => segment,
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
         };
-        if request.cancel.load(Ordering::Acquire) {
+        if request.cancelled() {
             return Ok(());
         }
         unsafe {
             if stream.is_none() {
-                lease = acquire(request)?;
-                if lease.is_none() || request.cancel.load(Ordering::Acquire) {
+                lease = acquire(request.playback, || request.cancelled())?;
+                if lease.is_none() || request.cancelled() {
                     return Ok(());
                 }
                 let devices: IMMDeviceEnumerator =
@@ -119,7 +223,7 @@ fn play(segments: mpsc::Receiver<(u32, Vec<f32>)>, request: &Speech, start: Inst
             let gain = f32::from(request.settings.tts_volume) / 100.0;
             let mut written = 0;
             let mut last_write = Instant::now();
-            while written < samples.len() && !request.cancel.load(Ordering::Acquire) {
+            while written < samples.len() && !request.cancelled() {
                 let free = capacity.saturating_sub(client.0.GetCurrentPadding().map_err(error)?);
                 let frames = (free as usize).min(samples.len() - written);
                 if frames == 0 {
@@ -140,7 +244,7 @@ fn play(segments: mpsc::Receiver<(u32, Vec<f32>)>, request: &Speech, start: Inst
                 if first {
                     first = false;
                     (request.report)(json!({
-                        "event":"playback_started","tts_provider":"kokoro",
+                        "event":"playback_started","tts_provider":request.provider,
                         "first_audio_ms":start.elapsed().as_millis() as u64,
                     }));
                 }
@@ -149,7 +253,7 @@ fn play(segments: mpsc::Receiver<(u32, Vec<f32>)>, request: &Speech, start: Inst
     }
     if let Some((client, _, _, _)) = stream.as_ref() {
         let started = Instant::now();
-        while !request.cancel.load(Ordering::Acquire) && unsafe { client.0.GetCurrentPadding().map_err(error)? } != 0 {
+        while !request.cancelled() && unsafe { client.0.GetCurrentPadding().map_err(error)? } != 0 {
             if started.elapsed() >= Duration::from_secs(2) {
                 return Err("Speaker did not finish playing buffered audio".into());
             }
@@ -207,7 +311,15 @@ fn kokoro(model: &sherpa::Synthesizer, request: &Speech, start: Instant) -> Resu
     let speed = f32::from(request.settings.tts_speed) / 100.0;
     std::thread::scope(|scope| {
         let (tx, rx) = mpsc::sync_channel(1);
-        let playback = scope.spawn(move || play(rx, request, start));
+        let playback_request = PlaybackRequest {
+            settings: &request.settings,
+            cancel: &request.cancel,
+            interrupt: None,
+            playback: &request.playback,
+            report: &*request.report,
+            provider: "kokoro",
+        };
+        let playback = scope.spawn(move || play(rx, &playback_request, start));
         let synthesis = (|| {
             for sentence in segments(&request.text).take(64) {
                 if request.cancel.load(Ordering::Acquire) {
@@ -227,7 +339,7 @@ fn kokoro(model: &sherpa::Synthesizer, request: &Speech, start: Instant) -> Resu
 }
 
 fn windows_voice(voice: &ISpVoice, request: &Speech, start: Instant) -> Result<(), String> {
-    let Some(_lease) = acquire(request)? else {
+    let Some(_lease) = acquire(&request.playback, || request.cancel.load(Ordering::Acquire))? else {
         return Ok(());
     };
     let error = |err| format!("Windows text-to-speech failed ({err})");

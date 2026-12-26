@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use freefall_client_core::backend::Input;
+use freefall_client_core::backend::{Input, Opened};
 use freefall_client_core::plan::{Held, PlannedEvent};
 use freefall_client_core::privacy::TargetBinding;
 use freefall_client_core::protocol::Mode;
@@ -787,6 +787,10 @@ impl Input for WinInput {
 
     fn set_cancel_flag(&mut self, cancel: Arc<AtomicBool>) {
         self.cancel = Some(cancel);
+    }
+
+    fn open(&mut self, name: &str, target: Option<TargetBinding>) -> Result<Opened, String> {
+        super::launch::open_for_client(name, target, || check_cancel(self.cancel.as_deref()).is_err())
     }
 
     fn post(

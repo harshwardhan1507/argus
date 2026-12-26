@@ -449,6 +449,7 @@ class Session:
         # the app with memory.set. Held in this session only, never written
         # here; it reaches only the planner prompt.
         self.memory = ""
+        self._agy_planner = None
         self.user_tasks = set()  # task ids the user started in the app (origin "user")
         self.routines = {}  # supplied by this client only, never read from another session
         self.displays = {}  # display id -> session.create display info (origin, size in points)
@@ -646,7 +647,11 @@ class Session:
         process starts; nothing about the screen is sent. Any failure is left
         for the first request to report, as before."""
         try:
-            await get_provider(self.cfg.provider, self.cfg).warm()
+            planner = self.planner_provider(self.cfg.provider)
+            if planner is self._agy_planner:
+                await planner.warmup()
+            else:
+                await planner.warm()
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -1035,7 +1040,9 @@ class Session:
                 # The client already has a live.state with the reason; keep the
                 # session open so it can retry. Direct callers (bench) still get it.
                 with suppress(LiveStartError):
-                    await self.live_start(d.get("provider"), speak=d.get("speak") is True)
+                    await self.live_start(
+                        d.get("provider"), speak=d.get("speak") is True, voice_only=d.get("voice_only") is True
+                    )
             case "live.stop":
                 await self.live_stop()
             case "ax.result":
@@ -1151,6 +1158,20 @@ class Session:
 
         return get_pointer(self.cfg.pointer, self.cfg)
 
+    def planner_provider(self, spec):
+        # Scope the warm CLI conversation to one owner session and its default planner.
+        vendor, _ = split_spec(spec)
+        if not self.owner or self.platform != "windows" or spec != self.cfg.provider or vendor not in {"agy", "antigravity"}:
+            return get_provider(spec, self.cfg)
+        if self._agy_planner is None:
+            self._agy_planner = get_provider(spec, self.cfg)
+        return self._agy_planner
+
+    async def close_agy_planner(self):
+        planner, self._agy_planner = self._agy_planner, None
+        if planner is not None:
+            await planner.aclose()
+
     def brain(self, provider=None, decider=None, planning=False, model=None):
         """planning=True: the provider writes the lines (a task), not the owner (`act`).
         model: a provider object to use instead of building one (instant commands)."""
@@ -1166,7 +1187,7 @@ class Session:
         sync_held(sink.held, self.state.get("held", []))
         guide = self.mode == "guide"
         b = SessionBrain(
-            provider=model or get_provider(provider or cfg.provider, cfg),
+            provider=model or self.planner_provider(provider or cfg.provider),
             decider=decision,
             ring=self.ring,
             executor=sink,
@@ -1669,6 +1690,11 @@ class Session:
             await self.emit("error", code=acting_code(exc), message=str(exc))
         except Exception as exc:
             await self.task_crashed(t, exc)
+        finally:
+            if not self.memory or self.stopping:
+                # A CLI conversation also stores context. End it between tasks
+                # when the user has not enabled cross-task memory.
+                await self.close_agy_planner()
         self.tasks.done(t.id)
         self.current = None
         await self.publish_tasks(t.id, candidate)
@@ -1840,7 +1866,7 @@ class Session:
             return False
         return self.owner or getattr(self.cfg, "drive_allowed", False) is True
 
-    async def live_start(self, provider=None, speak=False):
+    async def live_start(self, provider=None, speak=False, *, voice_only=False):
         from ..live import LiveAgent, ProviderGrounder, Resolver, fallbacks, make_backend
 
         if self.live is not None or self.guard_tripped():
@@ -1850,6 +1876,17 @@ class Session:
         if provider is not None and not isinstance(provider, str):
             raise ValueError("invalid live provider")
         spec = provider or cfg.live_provider
+        vendor, _ = split_spec(spec)
+        if voice_only and vendor != "fake":
+            from ..providers.gemini_live import DEFAULT_BASE_URL
+
+            if vendor not in {"gemini", "gemini-live"} or cfg.base_url_unchecked("gemini") not in {
+                "",
+                DEFAULT_BASE_URL,
+            }:
+                reason = "Voice-only Live requires the official Gemini Live endpoint"
+                await self.emit("live.state", on=False, provider=redact(spec), error=reason)
+                raise LiveStartError(reason)
         # The app that started the brain sends the user's Live choice; any
         # other client picks only what the brain's config allows (#957/#958).
         if provider and not self.owner:
@@ -1876,7 +1913,7 @@ class Session:
         # out of quota or not served yet). A client other than the app gets a
         # fallback only when the brain's config allows it too.
         candidates = [spec]
-        for alt in fallbacks(spec):
+        for alt in () if voice_only else fallbacks(spec):
             if not self.owner:
                 try:
                     egress.check("live provider", alt, cfg)
@@ -1889,16 +1926,16 @@ class Session:
             try:
                 backend = make_backend(candidate, cfg, silence_ms=cfg.live_silence_ms)
                 grounder = None
-                if cfg.grounder:
+                if cfg.grounder and not voice_only:
                     try:
                         grounder = ProviderGrounder(cfg.grounder, cfg)
                     except Exception:
                         grounder = None
-                ax = self.ax_query if "ax.query" in self.capabilities else None
-                decider = get_decider(cfg.decider, cfg)
-                elements = self.elements if self.target_app and not self.local else None
+                ax = self.ax_query if not voice_only and "ax.query" in self.capabilities else None
+                decider = None if voice_only else get_decider(cfg.decider, cfg)
+                elements = self.elements if not voice_only and self.target_app and not self.local else None
                 resolver = Resolver(ax, grounder, self.ring.newest, chooser=decider, elements=elements, ring=self.ring)
-                agent = LiveAgent(self, backend, resolver, decider, speak=speak)
+                agent = LiveAgent(self, backend, resolver, decider, speak=speak, voice_only=voice_only)
                 await agent.start()
                 break
             except Exception as exc:
@@ -1921,7 +1958,8 @@ class Session:
         self.live = agent
         self.drop_audio()
         self.audio_overflow = False
-        await self.emit("live.state", on=True, provider=backend.name, fps=backend.max_fps, audio_rate=24000)
+        media = {"voice_only": True} if voice_only else {"fps": backend.max_fps}
+        await self.emit("live.state", on=True, provider=backend.name, audio_rate=24000, **media)
         # Listening tells clients to drop pending commands and release held input.
         if not self.turn_busy():
             await self.label("Listening")
@@ -2125,6 +2163,7 @@ class Session:
             if self.capture:
                 cleanup.callback(self.capture.stop)
             cleanup.push_async_callback(self.live_stop, notify=False)
+            cleanup.push_async_callback(self.close_agy_planner)
             if self.warming and not self.warming.done():
                 self.warming.cancel()  # a half-started app-server is closed by shared_client
                 with suppress(asyncio.CancelledError):

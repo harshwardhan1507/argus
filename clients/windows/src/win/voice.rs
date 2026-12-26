@@ -22,6 +22,7 @@ use crate::voice_capture::{Endpoint, INITIAL_SILENCE_S, MAX_CAPTURE_S, RATE, Rum
 
 pub(super) type Pointer = Option<[f64; 2]>;
 pub(super) type Reporter<'a> = dyn Fn(Value) + Send + Sync + 'a;
+pub(super) type ChunkSink<'a> = dyn FnMut(&[u8]) -> Result<(), String> + 'a;
 
 pub(super) struct Apartment;
 
@@ -98,6 +99,7 @@ pub(super) fn record(
     cancel: &AtomicBool,
     report: &Reporter<'_>,
     mut stream: Option<&mut super::streaming::Utterance>,
+    mut live_chunks: Option<&mut ChunkSink<'_>>,
 ) -> Result<Option<(Vec<u8>, Pointer, bool)>, String> {
     let error = |stage| move |err: windows::core::Error| format!("Microphone {stage} failed ({err})");
     unsafe {
@@ -186,6 +188,12 @@ pub(super) fn record(
                 }
                 if let Some(filter) = filter.as_mut() {
                     filter.process(&mut pcm[offset..]);
+                }
+                if let Some(sink) = live_chunks.as_deref_mut() {
+                    if cancel.load(Ordering::Acquire) {
+                        return Ok(None);
+                    }
+                    sink(&pcm[offset..])?;
                 }
                 let mut sum_sq = 0.0;
                 for pair in pcm[offset..].chunks_exact(2) {
