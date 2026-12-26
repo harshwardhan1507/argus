@@ -25,6 +25,7 @@ pub mod app;
 pub mod background;
 pub mod brain;
 pub mod cursor_mask;
+pub mod doctor;
 pub mod frame;
 pub mod fsm;
 pub mod hooks;
@@ -69,6 +70,11 @@ pub fn disclosure(a: &Args) -> String {
 /// The binary: `--fake` runs the fake backends on any OS; otherwise the real
 /// Windows backends (Windows only).
 pub fn main() -> i32 {
+    if std::env::args().nth(1).as_deref() == Some("--doctor") {
+        let report = doctor::run();
+        print!("{}", report.format());
+        return report.exit_code();
+    }
     let a = match runner::cli_args() {
         Ok(a) => a,
         Err(code) => return code,

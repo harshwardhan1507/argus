@@ -276,7 +276,7 @@ impl Settings {
             let v = v.trim();
             match k.trim() {
                 "model" if !v.is_empty() => s.model = v.into(),
-                "fast_model" if crate::router::gemini_spec(v, "gemini") => s.fast_model = v.into(),
+                "fast_model" if crate::router::fast_model_spec(v) => s.fast_model = v.into(),
                 "live_model" if crate::router::gemini_spec(v, "gemini-live") => s.live_model = v.into(),
                 "mode" => s.mode = Mode::parse(v).unwrap_or(s.mode),
                 "drive_allowed" => s.drive_allowed = v == "true",
@@ -570,6 +570,7 @@ pub fn key_env(model: &str) -> Option<&'static str> {
         "gemini" | "gemini-live" | "gemini-computer-use" => Some("GEMINI_API_KEY"),
         "openrouter" => Some("OPENROUTER_API_KEY"),
         "deepseek" => Some("DEEPSEEK_API_KEY"),
+        "nvidia" => Some("NVIDIA_API_KEY"),
         _ => None,
     }
 }
@@ -674,6 +675,7 @@ mod tests {
             Some("OPENROUTER_API_KEY")
         );
         assert_eq!(key_env("anthropic:claude-haiku-5-5"), Some("ANTHROPIC_API_KEY"));
+        assert_eq!(key_env("nvidia:meta/llama-3.1-8b-instruct"), Some("NVIDIA_API_KEY"));
         assert_eq!(key_env("fake:demo"), None);
         assert_eq!(key_env("agy:default"), None, "agy CLI needs no key");
         assert_eq!(key_env("ollama:llama4"), None, "local models need no key");
