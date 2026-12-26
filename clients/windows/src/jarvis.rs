@@ -379,25 +379,61 @@ pub fn match_fast(text: &str) -> Option<FastAction> {
         && !["write a ", "write an ", "write me ", "write about ", "write code "]
             .iter()
             .any(|p| lower.starts_with(p))
-        && !lower.contains(" in ")
-        && !lower.contains(" into ")
     {
-        let mut action = local("Writing in Notepad…", ActionKind::Write);
-        // Keep literal punctuation that the command matcher normally trims.
         let literal = text.trim();
         let start = literal.find(&clean)? + prefix.len();
-        action.target = literal.get(start..)?.trim().to_owned();
-        action.subject = "Notepad".into();
-        action.verify_exes = vec!["notepad"];
-        return Some(action);
+        let raw_rest = literal.get(start..)?.trim();
+        let rest_lower = raw_rest.trim_end_matches(['.', '!', '?']).to_ascii_lowercase();
+        // Allow explicit "in notepad" / "on notepad" / "into the notepad" suffixes (e.g. "write 1 2 3 4 5 6 in notepad").
+        let stripped = [
+            " inside the notepad",
+            " inside notepad",
+            " in the notepad",
+            " into the notepad",
+            " on the notepad",
+            " in notepad",
+            " into notepad",
+            " on notepad",
+            " in the note pad",
+            " on the note pad",
+            " in note pad",
+            " on note pad",
+            " in node pad",
+            " on node pad",
+        ]
+        .iter()
+        .find_map(|sfx| {
+            let body = rest_lower.strip_suffix(sfx)?;
+            let trimmed_end = body.len();
+            raw_rest.get(..trimmed_end).map(|s| s.trim_end_matches([',', ' ']))
+        });
+        let target_text = match stripped {
+            Some(body) => body,
+            None if !lower.contains(" in ") && !lower.contains(" into ") => raw_rest,
+            None => return None,
+        };
+        if !target_text.is_empty() {
+            let mut action = local("Writing in Notepad…", ActionKind::Write);
+            action.target = target_text.to_owned();
+            action.subject = "Notepad".into();
+            action.verify_exes = vec!["notepad"];
+            return Some(action);
+        }
     }
 
     // Deterministic window management actions (English + Hinglish).
     match lower.as_str() {
-        "restore" | "restore window" | "restore this window" | "restore this" => {
+        "restore"
+        | "restore window"
+        | "restore the window"
+        | "restore this window"
+        | "restore this"
+        | "unmaximize"
+        | "unminimize" => {
             return Some(local("Restoring window…", ActionKind::RestoreActive));
         }
-        "new tab" | "open new tab" | "open a new tab" | "create a new tab" | "create new tab" | "add a tab" => {
+        "new tab" | "open new tab" | "open a new tab" | "create a new tab" | "create new tab" | "add a tab"
+        | "add a new tab" | "add new tab" => {
             return Some(local("Opening tab…", ActionKind::NewTab));
         }
         "close tab" | "close the tab" | "close this tab" | "close current tab" | "close the current tab" => {
@@ -405,8 +441,16 @@ pub fn match_fast(text: &str) -> Option<FastAction> {
         }
         "minimize"
         | "minimize window"
+        | "minimize the window"
+        | "minimize active window"
+        | "minimize the active window"
         | "minimize this"
         | "minimize this window"
+        | "minimise"
+        | "minimise window"
+        | "minimise the window"
+        | "minimise this"
+        | "minimise this window"
         | "window chota karo"
         | "chota karo" => {
             return Some(FastAction {
@@ -420,9 +464,18 @@ pub fn match_fast(text: &str) -> Option<FastAction> {
         }
         "maximize"
         | "maximize window"
+        | "maximize the window"
+        | "maximize active window"
+        | "maximize the active window"
         | "maximize this"
         | "maximize this window"
+        | "maximise"
+        | "maximise window"
+        | "maximise the window"
+        | "maximise this"
+        | "maximise this window"
         | "full screen"
+        | "fullscreen"
         | "window bada karo"
         | "bada karo" => {
             return Some(FastAction {
@@ -463,7 +516,12 @@ pub fn match_fast(text: &str) -> Option<FastAction> {
         .strip_prefix("close the ")
         .or_else(|| lower.strip_prefix("close "))
     {
-        let target = target.trim();
+        let mut target = target.trim();
+        for suffix in [" please", " for me"] {
+            if target.ends_with(suffix) {
+                target = target[..target.len() - suffix.len()].trim_end_matches([',', ' ']);
+            }
+        }
         let mut action = match target {
             "browser" => {
                 let mut a = local("", ActionKind::CloseActive);
@@ -491,28 +549,55 @@ pub fn match_fast(text: &str) -> Option<FastAction> {
     }
 
     let system = match lower.as_str() {
-        "volume up" | "increase volume" | "turn up the volume" => {
+        "volume up" | "increase volume" | "turn up the volume" | "turn the volume up" | "turn volume up"
+        | "raise volume" | "raise the volume" | "louder" | "volume higher" => {
             Some(("Increasing volume", ActionKind::AdjustVolume(5)))
         }
-        "volume down" | "decrease volume" | "turn down the volume" => {
-            Some(("Decreasing volume", ActionKind::AdjustVolume(-5)))
+        "volume down"
+        | "decrease volume"
+        | "turn down the volume"
+        | "turn the volume down"
+        | "turn volume down"
+        | "lower volume"
+        | "lower the volume"
+        | "quieter"
+        | "volume lower" => Some(("Decreasing volume", ActionKind::AdjustVolume(-5))),
+        "play" | "play media" | "resume" | "resume media" | "resume music" | "resume playback" => {
+            Some(("Playing media", ActionKind::Media(MediaCommand::Play)))
         }
-        "play" | "play media" | "resume playback" => Some(("Playing media", ActionKind::Media(MediaCommand::Play))),
-        "pause" | "pause media" | "pause playback" => Some(("Pausing media", ActionKind::Media(MediaCommand::Pause))),
-        "take a screenshot" | "take screenshot" => Some(("Taking screenshot", ActionKind::Screenshot)),
-        "switch window" | "switch windows" | "previous window" => Some(("Switching windows", ActionKind::SwitchWindow)),
-        "mute" | "mute volume" | "mute system volume" => Some(("Muting volume", ActionKind::Mute(true))),
-        "unmute" | "unmute volume" | "unmute system volume" => Some(("Unmuting volume", ActionKind::Mute(false))),
+        "pause" | "pause media" | "pause music" | "pause playback" => {
+            Some(("Pausing media", ActionKind::Media(MediaCommand::Pause)))
+        }
+        "take a screenshot" | "take screenshot" | "screenshot" | "capture screenshot" | "capture screen" => {
+            Some(("Taking screenshot", ActionKind::Screenshot))
+        }
+        "switch window" | "switch windows" | "previous window" | "next window" | "alt tab" => {
+            Some(("Switching windows", ActionKind::SwitchWindow))
+        }
+        "mute" | "mute volume" | "mute the volume" | "mute system volume" | "mute audio" | "mute the audio"
+        | "mute sound" | "mute the sound" => Some(("Muting volume", ActionKind::Mute(true))),
+        "unmute"
+        | "unmute volume"
+        | "unmute the volume"
+        | "unmute system volume"
+        | "unmute audio"
+        | "unmute the audio"
+        | "unmute sound"
+        | "unmute the sound" => Some(("Unmuting volume", ActionKind::Mute(false))),
         "play pause" | "play/pause" | "play or pause" | "play or pause media" | "toggle media playback" => {
             Some(("Toggling playback", ActionKind::Media(MediaCommand::PlayPause)))
         }
-        "next track" | "next song" => Some(("Skipping to the next track", ActionKind::Media(MediaCommand::Next))),
-        "previous track" | "previous song" => {
+        "next track" | "next song" | "skip" | "skip track" | "skip song" | "skip this song" | "skip this track" => {
+            Some(("Skipping to the next track", ActionKind::Media(MediaCommand::Next)))
+        }
+        "previous track" | "previous song" | "prev track" | "prev song" | "last track" | "last song" => {
             Some(("Going to the previous track", ActionKind::Media(MediaCommand::Previous)))
         }
         _ => lower
             .strip_prefix("set volume to ")
+            .or_else(|| lower.strip_prefix("set the volume to "))
             .or_else(|| lower.strip_prefix("set system volume to "))
+            .or_else(|| lower.strip_prefix("volume to "))
             .and_then(|value| {
                 value
                     .trim_end_matches('%')
@@ -537,6 +622,7 @@ pub fn match_fast(text: &str) -> Option<FastAction> {
 
     if let Some(query) = lower
         .strip_prefix("search files for ")
+        .or_else(|| lower.strip_prefix("search my files for "))
         .or_else(|| lower.strip_prefix("find files named "))
         .or_else(|| lower.strip_prefix("search all drives for "))
         .or_else(|| lower.strip_prefix("search this pc for "))
@@ -562,8 +648,10 @@ pub fn match_fast(text: &str) -> Option<FastAction> {
 
     // Web searches: English ("search <q>", "google <q>") + Hinglish ("<q> search karo").
     if let Some(q) = lower
-        .strip_prefix("search youtube for ")
+        .strip_prefix("search on youtube for ")
+        .or_else(|| lower.strip_prefix("search youtube for "))
         .or_else(|| lower.strip_prefix("search on youtube "))
+        .or_else(|| lower.strip_prefix("youtube search "))
     {
         let q = clean[lower.len() - q.len()..].trim();
         if !q.is_empty() {
@@ -612,6 +700,8 @@ pub fn match_fast(text: &str) -> Option<FastAction> {
     if let Some(q) = lower
         .strip_prefix("search google for ")
         .or_else(|| lower.strip_prefix("search on google for "))
+        .or_else(|| lower.strip_prefix("search on google "))
+        .or_else(|| lower.strip_prefix("search the web for "))
         .or_else(|| lower.strip_prefix("search for "))
         .or_else(|| lower.strip_prefix("google "))
         .or_else(|| lower.strip_prefix("search "))
@@ -627,6 +717,22 @@ pub fn match_fast(text: &str) -> Option<FastAction> {
                 verify_titles: vec!["google"],
             });
         }
+    }
+
+    // Safe navigation phrases restricted strictly to existing known_open websites.
+    if let Some(site) = lower
+        .strip_prefix("take me to the ")
+        .or_else(|| lower.strip_prefix("take me to "))
+        .or_else(|| lower.strip_prefix("go to the "))
+        .or_else(|| lower.strip_prefix("go to "))
+    {
+        let mut site = site.trim();
+        for suffix in [" please", " for me"] {
+            if site.ends_with(suffix) {
+                site = site[..site.len() - suffix.len()].trim_end_matches([',', ' ']);
+            }
+        }
+        return known_open(site).filter(|action| action.kind == ActionKind::OpenUrl);
     }
 
     // App / Website launch: English prefixes ("open <x>") or Hinglish suffixes ("<x> kholo / open karo / chalao").
@@ -723,7 +829,7 @@ fn known_open(name: &str) -> Option<FastAction> {
                 vec!["chrome", "msedge", "firefox", "brave"],
                 vec!["reddit"],
             ),
-            "notepad" | "note pad" => (
+            "notepad" | "note pad" | "node pad" | "notepads" | "note pads" => (
                 "Notepad",
                 ActionKind::Launch,
                 "notepad",
@@ -972,6 +1078,12 @@ mod tests {
         }
         assert!(match_fast("right one two three").is_none());
         assert_eq!(match_fast("write one two three").unwrap().target, "one two three");
+        assert_eq!(
+            match_fast("write 1 2 3 4 5 6 in notepad").unwrap().target,
+            "1 2 3 4 5 6"
+        );
+        assert_eq!(match_fast("type hello into the notepad").unwrap().target, "hello");
+        assert!(match_fast("write hello in chrome").is_none());
     }
 
     #[test]
@@ -1098,5 +1210,154 @@ mod tests {
         );
         assert!(match_fast("open chrome and search for cats").is_none());
         assert!(match_fast("explain quantum physics").is_none());
+    }
+
+    #[test]
+    fn stt_phrasing_aliases_match_safely() {
+        use ActionKind::*;
+
+        // Write / type in/on/inside notepad aliases.
+        for (input, expected) in [
+            ("write hello on notepad", "hello"),
+            ("write hello on the notepad", "hello"),
+            ("type 123 inside notepad", "123"),
+            ("type 123 inside the notepad", "123"),
+            ("write notes on note pad", "notes"),
+            ("write notes on the note pad", "notes"),
+            ("write test in node pad", "test"),
+            ("write test on node pad", "test"),
+        ] {
+            let action = match_fast(input).unwrap_or_else(|| panic!("missed: {input}"));
+            assert_eq!(action.kind, Write, "{input}");
+            assert_eq!(action.target, expected, "{input}");
+            assert_eq!(action.verify_exes, ["notepad"], "{input}");
+        }
+
+        // Window management aliases.
+        for (input, kind) in [
+            ("restore the window", RestoreActive),
+            ("unmaximize", RestoreActive),
+            ("unminimize", RestoreActive),
+            ("add a new tab", NewTab),
+            ("add new tab", NewTab),
+            ("minimize the window", MinimizeActive),
+            ("minimize active window", MinimizeActive),
+            ("minimize the active window", MinimizeActive),
+            ("minimise", MinimizeActive),
+            ("minimise window", MinimizeActive),
+            ("minimise the window", MinimizeActive),
+            ("minimise this", MinimizeActive),
+            ("minimise this window", MinimizeActive),
+            ("maximize the window", MaximizeActive),
+            ("maximize active window", MaximizeActive),
+            ("maximize the active window", MaximizeActive),
+            ("maximise", MaximizeActive),
+            ("maximise window", MaximizeActive),
+            ("maximise the window", MaximizeActive),
+            ("maximise this", MaximizeActive),
+            ("maximise this window", MaximizeActive),
+            ("fullscreen", MaximizeActive),
+            ("close notepad please", CloseActive),
+            ("close the chrome for me", CloseActive),
+            ("close browser, please", CloseActive),
+        ] {
+            let action = match_fast(input).unwrap_or_else(|| panic!("missed: {input}"));
+            assert_eq!(action.kind, kind, "{input}");
+        }
+
+        // Volume, audio, media, screenshot, and window switching aliases.
+        for (input, kind) in [
+            ("turn the volume up", AdjustVolume(5)),
+            ("turn volume up", AdjustVolume(5)),
+            ("raise volume", AdjustVolume(5)),
+            ("raise the volume", AdjustVolume(5)),
+            ("louder", AdjustVolume(5)),
+            ("volume higher", AdjustVolume(5)),
+            ("turn the volume down", AdjustVolume(-5)),
+            ("turn volume down", AdjustVolume(-5)),
+            ("lower volume", AdjustVolume(-5)),
+            ("lower the volume", AdjustVolume(-5)),
+            ("quieter", AdjustVolume(-5)),
+            ("volume lower", AdjustVolume(-5)),
+            ("mute the volume", Mute(true)),
+            ("mute audio", Mute(true)),
+            ("mute the audio", Mute(true)),
+            ("mute sound", Mute(true)),
+            ("mute the sound", Mute(true)),
+            ("unmute the volume", Mute(false)),
+            ("unmute audio", Mute(false)),
+            ("unmute the audio", Mute(false)),
+            ("unmute sound", Mute(false)),
+            ("unmute the sound", Mute(false)),
+            ("set the volume to 40%", SetVolume(40)),
+            ("volume to 25 percent", SetVolume(25)),
+            ("resume", Media(MediaCommand::Play)),
+            ("resume media", Media(MediaCommand::Play)),
+            ("resume music", Media(MediaCommand::Play)),
+            ("pause music", Media(MediaCommand::Pause)),
+            ("skip", Media(MediaCommand::Next)),
+            ("skip track", Media(MediaCommand::Next)),
+            ("skip song", Media(MediaCommand::Next)),
+            ("skip this song", Media(MediaCommand::Next)),
+            ("skip this track", Media(MediaCommand::Next)),
+            ("prev track", Media(MediaCommand::Previous)),
+            ("prev song", Media(MediaCommand::Previous)),
+            ("last track", Media(MediaCommand::Previous)),
+            ("last song", Media(MediaCommand::Previous)),
+            ("screenshot", Screenshot),
+            ("capture screenshot", Screenshot),
+            ("capture screen", Screenshot),
+            ("next window", SwitchWindow),
+            ("alt tab", SwitchWindow),
+        ] {
+            let action = match_fast(input).unwrap_or_else(|| panic!("missed: {input}"));
+            assert_eq!(action.kind, kind, "{input}");
+        }
+
+        // Search aliases (including stripping "for" cleanly on YouTube/Google).
+        assert_eq!(
+            match_fast("search my files for report").unwrap().kind,
+            SearchFiles { all_drives: false }
+        );
+        assert_eq!(
+            match_fast("search on youtube for cats").unwrap().target,
+            "https://www.youtube.com/results?search_query=cats"
+        );
+        assert_eq!(
+            match_fast("youtube search lo fi").unwrap().target,
+            "https://www.youtube.com/results?search_query=lo+fi"
+        );
+        assert_eq!(
+            match_fast("search on google rust").unwrap().target,
+            "https://www.google.com/search?q=rust"
+        );
+        assert_eq!(
+            match_fast("search the web for weather").unwrap().target,
+            "https://www.google.com/search?q=weather"
+        );
+
+        // Safe navigation strictly limited to known_open websites.
+        assert_eq!(
+            match_fast("take me to youtube").unwrap().target,
+            "https://www.youtube.com"
+        );
+        assert_eq!(
+            match_fast("take me to the github, please").unwrap().target,
+            "https://github.com"
+        );
+        assert_eq!(match_fast("go to reddit").unwrap().target, "https://www.reddit.com");
+        assert_eq!(
+            match_fast("go to the chatgpt for me").unwrap().target,
+            "https://chatgpt.com"
+        );
+        // Must NOT launch arbitrary apps/paths or override listening commands.
+        assert!(match_fast("take me to notepad").is_none());
+        assert!(match_fast("go to cmd").is_none());
+        assert!(match_fast("take me to example.com").is_none());
+        assert!(match_fast("go to sleep").is_none());
+        // Compound refusal and approval checks stay intact.
+        assert!(match_fast("take me to youtube and mute").is_none());
+        assert!(match_fast("minimize then open chrome").is_none());
+        assert!(literal_needs_approval("please send this token"));
     }
 }
