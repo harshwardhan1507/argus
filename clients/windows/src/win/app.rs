@@ -576,14 +576,162 @@ fn brain_port(primary: bool) -> Result<u16, String> {
 
 // ------------------------------------------------------------------ the worker
 
-/// Only lock to a single Private target app when explicitly set; leaving it
-/// empty lets commands like "open chrome" act across the entire desktop.
-fn resolve_target(s: &Settings, _front: Option<isize>) -> Result<Option<(TargetBinding, String)>, String> {
-    let private = s.private.trim();
-    if private.is_empty() {
-        return Ok(None);
+const NO_TARGET_APP_ERR: &str = "no_target_app: focus the app you want ARGUS to work in, or set a Private app.";
+
+fn resolve_target_with(
+    s: &Settings,
+    front: Option<isize>,
+    find_named: impl FnOnce(&str) -> Result<TargetBinding, String>,
+    resolve_front: impl FnOnce(isize) -> Result<(TargetBinding, String), String>,
+) -> Result<Option<(TargetBinding, String)>, String> {
+    match app::choose_target(s, front) {
+        app::TargetChoice::None => Ok(None),
+        app::TargetChoice::Named(name) => Ok(Some((find_named(&name)?, name))),
+        app::TargetChoice::Front(hwnd) => Ok(Some(resolve_front(hwnd)?)),
+        app::TargetChoice::Missing => Err(NO_TARGET_APP_ERR.to_string()),
     }
-    Ok(Some((win::find_target(private)?, private.to_string())))
+}
+
+fn resolve_front_with(
+    hwnd: isize,
+    self_pid: u32,
+    is_alive: impl FnOnce(isize) -> bool,
+    owner_of: impl FnOnce(isize) -> u32,
+    start_time: impl FnOnce(u32) -> Option<u64>,
+    image_path: impl FnOnce(u32) -> Option<String>,
+) -> Result<(TargetBinding, String), String> {
+    if hwnd == 0 || !is_alive(hwnd) {
+        return Err(NO_TARGET_APP_ERR.to_string());
+    }
+    let pid = owner_of(hwnd);
+    if pid == 0 || pid == self_pid {
+        return Err(NO_TARGET_APP_ERR.to_string());
+    }
+    let Some(start_time) = start_time(pid) else {
+        return Err(NO_TARGET_APP_ERR.to_string());
+    };
+    let name = image_path(pid)
+        .map(|p| app::app_name(&p))
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "foreground app".to_string());
+    Ok((TargetBinding { pid, start_time }, name))
+}
+
+fn resolve_front_target(raw: isize) -> Result<(TargetBinding, String), String> {
+    resolve_front_with(
+        raw,
+        std::process::id(),
+        |h| unsafe { IsWindow(Some(win::probe::hwnd(h))).as_bool() },
+        |h| win::probe::owner_of(win::probe::hwnd(h)).0,
+        win::probe::start_time,
+        win::probe::image_path,
+    )
+}
+
+/// Bind Background mode to the explicit Private app or the remembered
+/// foreground window; Dry-run / Guide / Drive without a Private app share
+/// the full screen.
+fn resolve_target(s: &Settings, front: Option<isize>) -> Result<Option<(TargetBinding, String)>, String> {
+    resolve_target_with(s, front, win::find_target, resolve_front_target)
+}
+
+#[cfg(test)]
+mod target_tests {
+    use super::*;
+
+    fn binding(pid: u32, start_time: u64) -> TargetBinding {
+        TargetBinding { pid, start_time }
+    }
+
+    #[test]
+    fn resolve_target_prefers_private_then_front_then_errors_or_none() {
+        let mut s = Settings::default();
+        s.mode = Mode::Background;
+
+        // Explicit Private app wins even when a foreground window is present.
+        s.private = " notepad ".into();
+        let got = resolve_target_with(
+            &s,
+            Some(42),
+            |name| {
+                assert_eq!(name, "notepad");
+                Ok(binding(10, 100))
+            },
+            |_| panic!("front resolver must not run when Private app is set"),
+        )
+        .unwrap();
+        assert_eq!(got, Some((binding(10, 100), "notepad".into())));
+
+        // Without Private app, Background mode resolves the remembered foreground window.
+        s.private.clear();
+        let got = resolve_target_with(
+            &s,
+            Some(42),
+            |_| panic!("named resolver must not run without Private app"),
+            |hwnd| {
+                assert_eq!(hwnd, 42);
+                Ok((binding(20, 200), "Code".into()))
+            },
+        )
+        .unwrap();
+        assert_eq!(got, Some((binding(20, 200), "Code".into())));
+
+        // Without Private app or foreground window, Background mode fails with no_target_app.
+        let err = resolve_target_with(
+            &s,
+            None,
+            |_| panic!("named resolver must not run"),
+            |_| panic!("front resolver must not run"),
+        )
+        .unwrap_err();
+        assert!(err.starts_with("no_target_app: "), "{err}");
+
+        // Other modes without a Private app share the full screen (None).
+        for mode in [Mode::DryRun, Mode::Guide, Mode::Drive] {
+            s.mode = mode;
+            let got = resolve_target_with(
+                &s,
+                Some(42),
+                |_| panic!("named resolver must not run"),
+                |_| panic!("front resolver must not run"),
+            )
+            .unwrap();
+            assert_eq!(got, None, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn resolve_front_validates_alive_owner_and_excludes_self() {
+        let ok = resolve_front_with(
+            99,
+            1000,
+            |_| true,
+            |_| 2000,
+            |pid| (pid == 2000).then_some(777),
+            |_| Some(r"C:\Windows\System32\notepad.exe".into()),
+        )
+        .unwrap();
+        assert_eq!(ok, (binding(2000, 777), "notepad".into()));
+
+        // Fallback name when image path cannot be read or is empty.
+        let fallback = resolve_front_with(99, 1000, |_| true, |_| 2000, |_| Some(777), |_| None).unwrap();
+        assert_eq!(fallback, (binding(2000, 777), "foreground app".into()));
+
+        // Reject null hwnd, dead window, zero pid, own process, and exited process.
+        for (hwnd, alive, pid, start) in [
+            (0, true, 2000, Some(1)),
+            (99, false, 2000, Some(1)),
+            (99, true, 0, Some(1)),
+            (99, true, 1000, Some(1)),
+            (99, true, 2000, None),
+        ] {
+            let err = resolve_front_with(hwnd, 1000, |_| alive, |_| pid, |_| start, |_| None).unwrap_err();
+            assert!(
+                err.starts_with("no_target_app: "),
+                "hwnd={hwnd} alive={alive} pid={pid} start={start:?} -> {err}"
+            );
+        }
+    }
 }
 
 fn worker(rx: Receiver<ToWorker>, ui: impl Fn(ToUi) + Clone + Send + Sync + 'static, mut settings: Settings) {

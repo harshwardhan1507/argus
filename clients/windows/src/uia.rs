@@ -347,6 +347,146 @@ pub fn plan_act(e: &UiaElement, action: &AxAction, current: Option<&str>, backgr
     })
 }
 
+/// A stable 1-based numbered control for local-first targeting and overlay badges.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NumberedControl {
+    pub index: usize,
+    pub element_id: String,
+    pub role: String,
+    pub label: String,
+    /// `[x, y, width, height]` in frame coordinates.
+    pub rect: [f64; 4],
+}
+
+fn is_actionable_role(role: &str) -> bool {
+    matches!(
+        role,
+        "button"
+            | "field"
+            | "link"
+            | "tab"
+            | "menuitem"
+            | "cell"
+            | "row"
+            | "checkbox"
+            | "radio"
+            | "combobox"
+            | "slider"
+    )
+}
+
+fn is_redacted_value(v: &str) -> bool {
+    let trimmed = v.trim();
+    trimmed.eq_ignore_ascii_case("[redacted]") || trimmed.eq_ignore_ascii_case("redacted")
+}
+
+fn element_label(el: &AxElement) -> String {
+    for candidate in [
+        el.title.as_deref(),
+        el.label.as_deref(),
+        el.placeholder.as_deref(),
+        el.id.as_deref(),
+    ] {
+        if let Some(s) = candidate
+            && !s.trim().is_empty()
+        {
+            return s.trim().to_string();
+        }
+    }
+    String::new()
+}
+
+fn element_key(el: &AxElement) -> String {
+    if let Some(id) = el.id.as_deref()
+        && !id.trim().is_empty()
+    {
+        return id.trim().to_string();
+    }
+    if let Some(n) = el.n {
+        return format!("ax-{n}");
+    }
+    format!("{}:{}:{}:{}:{}", el.role, el.x, el.y, el.w, el.h)
+}
+
+/// Assign stable 1-based numbers to actionable, visible, enabled, non-password
+/// accessibility elements. Password fields, redacted values, disabled elements,
+/// non-actionable roles, and zero-area rects are never numbered.
+pub fn numbered_controls(elements: &[AxElement]) -> Vec<NumberedControl> {
+    let mut out = Vec::new();
+    for el in elements {
+        if el.role.eq_ignore_ascii_case(SECURE_ROLE) {
+            continue;
+        }
+        if el.value.as_deref().is_some_and(is_redacted_value) {
+            continue;
+        }
+        if !is_actionable_role(&el.role) {
+            continue;
+        }
+        if el.enabled == Some(false) {
+            continue;
+        }
+        if el.w <= 0 || el.h <= 0 {
+            continue;
+        }
+        let index = out.len() + 1;
+        out.push(NumberedControl {
+            index,
+            element_id: element_key(el),
+            role: el.role.clone(),
+            label: element_label(el),
+            rect: [el.x as f64, el.y as f64, el.w as f64, el.h as f64],
+        });
+    }
+    out
+}
+
+/// Flatten live `UiaElement` trees into numbered controls, skipping password
+/// elements (and their entire subtrees), disabled controls, non-actionable
+/// roles, and zero-area rects.
+pub fn numbered_controls_from_tree(roots: &[UiaElement]) -> Vec<NumberedControl> {
+    fn walk(e: &UiaElement, out: &mut Vec<AxElement>) {
+        if e.is_password {
+            return;
+        }
+        let r = role(e.control_type);
+        if is_actionable_role(r) && e.is_enabled && e.rect[2] > 0 && e.rect[3] > 0 {
+            out.push(AxElement {
+                n: None,
+                role: r.to_string(),
+                title: non_empty(&e.name),
+                label: non_empty(&e.help_text),
+                placeholder: None,
+                id: non_empty(&e.automation_id),
+                value: e.value.clone(),
+                enabled: None,
+                dialog: None,
+                x: e.rect[0],
+                y: e.rect[1],
+                w: e.rect[2],
+                h: e.rect[3],
+            });
+        }
+        for c in &e.children {
+            walk(c, out);
+        }
+    }
+    let mut flat = Vec::new();
+    for root in roots {
+        walk(root, &mut flat);
+    }
+    numbered_controls(&flat)
+}
+
+/// Look up a numbered control by its 1-based index. Returns `None` for 0 or
+/// any index not present in `controls`.
+pub fn find_numbered<'a>(controls: &'a [NumberedControl], index: usize) -> Option<&'a NumberedControl> {
+    if index == 0 {
+        return None;
+    }
+    controls.iter().find(|c| c.index == index)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -701,5 +841,183 @@ mod tests {
         ));
         // Drive mode (background=false) keeps Focus.
         assert_eq!(plan_act(&button, &AxAction::Focus, None, false).unwrap(), UiaAct::Focus);
+    }
+
+    fn make_ax_el(
+        role: &str,
+        title: Option<&str>,
+        id: Option<&str>,
+        value: Option<&str>,
+        enabled: Option<bool>,
+        rect: [i64; 4],
+    ) -> AxElement {
+        AxElement {
+            n: None,
+            role: role.to_string(),
+            title: title.map(str::to_string),
+            label: None,
+            placeholder: None,
+            id: id.map(str::to_string),
+            value: value.map(str::to_string),
+            enabled,
+            dialog: None,
+            x: rect[0],
+            y: rect[1],
+            w: rect[2],
+            h: rect[3],
+        }
+    }
+
+    #[test]
+    fn numbered_controls_assigns_deterministic_one_based_indices_to_actionable_elements() {
+        let elements = vec![
+            make_ax_el("window", Some("Main"), None, None, None, [0, 0, 800, 600]),
+            make_ax_el("text", Some("Heading"), None, None, None, [10, 10, 200, 24]),
+            make_ax_el("button", Some("Save"), Some("btn_save"), None, None, [10, 40, 80, 30]),
+            make_ax_el(
+                "field",
+                Some("Search"),
+                Some("txt_search"),
+                Some("hi"),
+                None,
+                [10, 80, 200, 28],
+            ),
+            make_ax_el("link", Some("Docs"), None, None, None, [10, 120, 60, 20]),
+            make_ax_el(
+                "checkbox",
+                Some("Remember"),
+                Some("chk_rem"),
+                None,
+                Some(true),
+                [10, 150, 120, 22],
+            ),
+            make_ax_el("combobox", Some("Country"), None, None, None, [10, 180, 150, 26]),
+            make_ax_el("tab", Some("General"), None, None, None, [10, 210, 90, 28]),
+            make_ax_el("menuitem", Some("Exit"), None, None, None, [10, 240, 100, 24]),
+            make_ax_el("radio", Some("Light"), None, None, None, [10, 270, 80, 22]),
+            make_ax_el("slider", Some("Volume"), None, None, None, [10, 300, 160, 20]),
+        ];
+
+        let numbered = numbered_controls(&elements);
+        assert_eq!(numbered.len(), 9);
+        let indices: Vec<usize> = numbered.iter().map(|c| c.index).collect();
+        assert_eq!(indices, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        assert_eq!(numbered[0].element_id, "btn_save");
+        assert_eq!(numbered[0].role, "button");
+        assert_eq!(numbered[0].label, "Save");
+        assert_eq!(numbered[0].rect, [10.0, 40.0, 80.0, 30.0]);
+        assert_eq!(numbered[1].element_id, "txt_search");
+        assert_eq!(numbered[2].element_id, "link:10:120:60:20");
+        assert_eq!(numbered[2].label, "Docs");
+        // Calling twice yields identical output.
+        assert_eq!(numbered, numbered_controls(&elements));
+    }
+
+    #[test]
+    fn numbered_controls_skips_passwords_redacted_disabled_and_zero_area() {
+        let elements = vec![
+            make_ax_el("password", None, None, None, None, [10, 10, 200, 24]),
+            make_ax_el(
+                "field",
+                Some("Secret"),
+                None,
+                Some("[redacted]"),
+                None,
+                [10, 40, 200, 24],
+            ),
+            make_ax_el("field", Some("Token"), None, Some("redacted"), None, [10, 70, 200, 24]),
+            make_ax_el("button", Some("Disabled"), None, None, Some(false), [10, 100, 80, 30]),
+            make_ax_el("button", Some("ZeroW"), None, None, None, [10, 140, 0, 30]),
+            make_ax_el("button", Some("ZeroH"), None, None, None, [10, 180, 80, 0]),
+            make_ax_el("button", Some("NegW"), None, None, None, [10, 220, -10, 30]),
+            make_ax_el("document", Some("Page"), None, None, None, [0, 0, 800, 600]),
+            make_ax_el(
+                "button",
+                Some("Valid"),
+                Some("btn_ok"),
+                None,
+                Some(true),
+                [10, 260, 80, 30],
+            ),
+        ];
+
+        let numbered = numbered_controls(&elements);
+        assert_eq!(numbered.len(), 1);
+        assert_eq!(numbered[0].index, 1);
+        assert_eq!(numbered[0].label, "Valid");
+        assert_eq!(numbered[0].element_id, "btn_ok");
+    }
+
+    #[test]
+    fn numbered_controls_from_tree_skips_password_subtrees() {
+        let mut pw = UiaElement {
+            control_type: control::EDIT,
+            name: "Password".into(),
+            is_enabled: true,
+            is_password: true,
+            rect: [10, 40, 200, 24],
+            ..Default::default()
+        };
+        pw.children.push(UiaElement {
+            control_type: control::BUTTON,
+            name: "Reveal".into(),
+            is_enabled: true,
+            rect: [180, 40, 24, 24],
+            ..Default::default()
+        });
+        let root = UiaElement {
+            control_type: control::WINDOW,
+            name: "Sign in".into(),
+            is_enabled: true,
+            rect: [0, 0, 400, 300],
+            children: vec![
+                UiaElement {
+                    control_type: control::EDIT,
+                    name: "User".into(),
+                    automation_id: "user_input".into(),
+                    is_enabled: true,
+                    rect: [10, 10, 200, 24],
+                    ..Default::default()
+                },
+                pw,
+                UiaElement {
+                    control_type: control::BUTTON,
+                    name: "Disabled".into(),
+                    is_enabled: false,
+                    rect: [10, 80, 80, 30],
+                    ..Default::default()
+                },
+                UiaElement {
+                    control_type: control::BUTTON,
+                    name: "Submit".into(),
+                    automation_id: "submit_btn".into(),
+                    is_enabled: true,
+                    rect: [10, 120, 80, 30],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let numbered = numbered_controls_from_tree(&[root]);
+        assert_eq!(numbered.len(), 2);
+        assert_eq!(numbered[0].index, 1);
+        assert_eq!(numbered[0].element_id, "user_input");
+        assert_eq!(numbered[1].index, 2);
+        assert_eq!(numbered[1].element_id, "submit_btn");
+    }
+
+    #[test]
+    fn find_numbered_looks_up_by_one_based_index() {
+        let elements = vec![
+            make_ax_el("button", Some("One"), Some("b1"), None, None, [0, 0, 10, 10]),
+            make_ax_el("button", Some("Two"), Some("b2"), None, None, [0, 20, 10, 10]),
+        ];
+        let numbered = numbered_controls(&elements);
+        assert_eq!(find_numbered(&numbered, 0), None);
+        assert_eq!(find_numbered(&numbered, 1).unwrap().element_id, "b1");
+        assert_eq!(find_numbered(&numbered, 2).unwrap().element_id, "b2");
+        assert_eq!(find_numbered(&numbered, 3), None);
+        assert_eq!(find_numbered(&[], 1), None);
     }
 }

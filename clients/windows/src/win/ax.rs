@@ -106,6 +106,12 @@ impl WinAx {
         }
     }
 
+    /// Numbered actionable controls from the last accessibility read, for
+    /// local click-through badges and fast index targeting.
+    pub fn numbered_controls(&self) -> Vec<uia::NumberedControl> {
+        uia::numbered_controls_from_tree(&self.last)
+    }
+
     /// One cached element to the pure struct; its value read only when allowed.
     fn read(&mut self, e: &IUIAutomationElement, under_password: bool, depth: usize) -> Result<UiaElement, String> {
         // SAFETY: cached reads on an element from this thread's UIA client.
