@@ -23,6 +23,7 @@
 
 pub mod app;
 pub mod background;
+pub mod badges;
 pub mod brain;
 pub mod cursor_mask;
 pub mod doctor;
