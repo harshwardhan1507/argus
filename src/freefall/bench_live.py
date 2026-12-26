@@ -636,7 +636,7 @@ async def bench_live(args, cfg: Config) -> int:
     fixture = Path(args.fixture or root / "app/build/FixtureApp.app")
     for p in (freefall, fixture):
         if not p.exists():
-            print(f"missing {p}: build with `FREEFALL_CONFIG=debug app/scripts/bundle.sh`")
+            print(f"missing {p}: supply an upstream macOS build using --freefall and --fixture")
             return 2
     clients = [c.strip() for c in getattr(args, "clients", "headless").split(",") if c.strip()]
     if unknown := [c for c in clients if c not in CLIENTS]:

@@ -14,6 +14,7 @@ No TCP, model or OS input: the session's command requests are stubbed.
 """
 
 import asyncio
+from itertools import count
 
 from freefall.brain.loop import Brain
 from freefall.commands import Command
@@ -42,6 +43,11 @@ def run_turns(monkeypatch, turns, *, max_turns=8, on_settle=None):
             s.cfg.max_turns = max_turns
             s.cfg.app_response_timeout_s = 0.01
             monkeypatch.setattr(s, "request", request)
+            if on_settle is not None:
+                # Windows may report the same monotonic tick for both stubbed calls.
+                start = s.clock.now()
+                ticks = count()
+                monkeypatch.setattr(s.clock, "now", lambda: start + next(ticks) / 1000)
             brain = s.brain(planning=True)
             if on_settle is not None:
                 settle = brain._settle

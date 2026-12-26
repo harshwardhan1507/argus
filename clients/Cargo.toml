@@ -1,12 +1,9 @@
-# Freefall Windows and Linux clients (Rust). The macOS client is Swift (app/,
-# later clients/macos/). Build and test from the repo root with `make test-clients`.
-# The Rust brain is rebuilt here one part at a time (clients/brain/).
-#
+# A.R.G.U.S. Windows client and shared Rust crates.
 # Dependencies are pinned exactly here (`=x.y.z`) and every transitive one is
 # fixed with its checksum in Cargo.lock. Build with `--locked`.
 [workspace]
 resolver = "3"
-members = ["protocol", "core", "windows", "linux", "brain/pycompat", "brain/gate", "brain/lines"]
+members = ["protocol", "core", "windows", "brain/pycompat", "brain/gate", "brain/lines"]
 
 [workspace.package]
 version = "0.3.1"
