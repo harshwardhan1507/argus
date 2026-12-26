@@ -22,7 +22,6 @@ OLLAMA_THINK_OFF = {"reasoning_effort": "none", "think": False}
 TEXT_ONLY_MODELS = frozenset(
     {
         "openai/gpt-oss-20b",
-        "qwen/qwen3.8-27b",
         "nvidia/nemotron-3.5-bolt-e4b",
     }
 )
@@ -81,8 +80,8 @@ class OpenAICompatibleProvider:
 
     def headers(self) -> dict[str, str]:
         h = {"content-type": "application/json"}
-        if self._key:
-            h["authorization"] = f"Bearer {self._key}"
+        if self._key and self._key.strip():
+            h["authorization"] = f"Bearer {self._key.strip()}"
         return h
 
     def payload(self, messages: list[Message], images: Sequence[Frame], max_tokens: int) -> dict:

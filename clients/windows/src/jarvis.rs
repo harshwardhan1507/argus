@@ -307,6 +307,47 @@ pub fn match_fast(text: &str) -> Option<FastAction> {
         _ => {}
     }
 
+    if let Some(target) = lower
+        .strip_prefix("close the ")
+        .or_else(|| lower.strip_prefix("close "))
+    {
+        let target = target.trim();
+        let known = [
+            ("notepad", "Notepad", vec!["notepad"], vec!["notepad"]),
+            ("note pad", "Notepad", vec!["notepad"], vec!["notepad"]),
+            ("chrome", "Chrome", vec!["chrome"], vec!["chrome"]),
+            ("edge", "Edge", vec!["msedge"], vec!["edge"]),
+            (
+                "browser",
+                "Browser",
+                vec!["chrome", "msedge", "firefox", "brave"],
+                vec![],
+            ),
+            (
+                "calculator",
+                "Calculator",
+                vec!["calculatorapp", "calc"],
+                vec!["calculator"],
+            ),
+            ("calc", "Calculator", vec!["calculatorapp", "calc"], vec!["calculator"]),
+            ("explorer", "Explorer", vec!["explorer"], vec!["file explorer"]),
+            ("file explorer", "Explorer", vec!["explorer"], vec!["file explorer"]),
+            ("zed", "Zed", vec!["zed"], vec!["zed"]),
+            ("vscode", "VS Code", vec!["code"], vec!["visual studio code"]),
+            ("vs code", "VS Code", vec!["code"], vec!["visual studio code"]),
+        ];
+        if let Some((_, subject, verify_exes, verify_titles)) = known.iter().find(|(k, _, _, _)| *k == target) {
+            return Some(FastAction {
+                label: format!("Closing {subject}…"),
+                subject: (*subject).into(),
+                kind: ActionKind::CloseActive,
+                target: String::new(),
+                verify_exes: verify_exes.clone(),
+                verify_titles: verify_titles.clone(),
+            });
+        }
+    }
+
     let system = match lower.as_str() {
         "take a screenshot" | "take screenshot" => Some(("Taking screenshot", ActionKind::Screenshot)),
         "switch window" | "switch windows" | "previous window" => Some(("Switching windows", ActionKind::SwitchWindow)),
@@ -720,6 +761,9 @@ mod tests {
         assert_eq!(match_fast("minimize window").unwrap().kind, ActionKind::MinimizeActive);
         assert_eq!(match_fast("maximize").unwrap().kind, ActionKind::MaximizeActive);
         assert_eq!(match_fast("close this window").unwrap().kind, ActionKind::CloseActive);
+        assert_eq!(match_fast("close notepad").unwrap().kind, ActionKind::CloseActive);
+        assert_eq!(match_fast("close the notepad").unwrap().subject, "Notepad");
+        assert_eq!(match_fast("close chrome").unwrap().subject, "Chrome");
         assert_eq!(match_fast("chrome kholo").unwrap().target, "chrome");
         assert_eq!(
             match_fast("youtube open karo").unwrap().target,

@@ -18,8 +18,8 @@ pub const BRAIN_PORT: u16 = 8765;
 pub const DEFAULT_MODEL: &str = "nvidia:nvidia/nemotron-3.5-super-vl-120b-a12b";
 /// The default fast model for short non-vision requests (NVIDIA NIM).
 pub const DEFAULT_FAST_MODEL: &str = "nvidia:nvidia/nemotron-3.5-bolt-e4b";
-/// The default fallback model when NVIDIA NIM fails over (Groq).
-pub const DEFAULT_FALLBACK_MODEL: &str = "groq:openai/gpt-oss-20b";
+/// The default fallback model when NVIDIA NIM fails over (Groq Vision).
+pub const DEFAULT_FALLBACK_MODEL: &str = "groq:qwen/qwen3.8-27b";
 /// Scripted demo model (no key and no network).
 pub const DEMO_MODEL: &str = "fake:demo";
 /// Confirmation countdown, seconds: as the macOS app (Settings > Safety, 1-10, default 3).

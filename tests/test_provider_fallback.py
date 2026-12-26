@@ -90,18 +90,15 @@ def test_groq_config_and_vendor_registration():
 
 
 def test_text_only_models_disable_images():
-    for model in ("openai/gpt-oss-20b", "qwen/qwen3.8-27b", "nvidia/nemotron-3.5-bolt-e4b"):
+    for model in ("openai/gpt-oss-20b", "nvidia/nemotron-3.5-bolt-e4b"):
         assert model in TEXT_ONLY_MODELS
         p = OpenAICompatibleProvider(model, "k", "https://example.com/v1", vendor="groq")
         assert p.supports_images is False
 
-    vl = OpenAICompatibleProvider(
-        "nvidia/nemotron-3.5-super-vl-120b-a12b",
-        "k",
-        "https://integrate.api.nvidia.com/v1",
-        vendor="nvidia",
-    )
-    assert vl.supports_images is True
+    for vision_model in ("nvidia/nemotron-3.5-super-vl-120b-a12b", "qwen/qwen3.8-27b"):
+        assert vision_model not in TEXT_ONLY_MODELS
+        vp = OpenAICompatibleProvider(vision_model, "k", "https://example.com/v1", vendor="groq")
+        assert vp.supports_images is True
 
 
 def test_get_provider_wraps_with_fallback_when_configured():

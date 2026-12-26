@@ -1523,13 +1523,15 @@ fn voice_update(ui: &mut Ui, event: Value) {
     diagnostic_event(ui, event.clone());
     match kind {
         "recording_started" => {
-            let label = match ui.voice_test {
-                VoiceTest::Wake => "Listening for Hey JARVIS…",
-                VoiceTest::HandsFree if ui.settings.listen_mode == "wake" => "Ready for your command",
-                _ => "Listening…",
+            let (label, tone) = match ui.voice_test {
+                VoiceTest::Wake => ("Listening for Argus wake up…", ArrowTone::Idle),
+                VoiceTest::HandsFree if ui.settings.listen_mode == "wake" => {
+                    ("Ready for your command", ArrowTone::Listening)
+                }
+                _ => ("Listening…", ArrowTone::Listening),
             };
             ui.fsm.transition(ui.active_req, AgentState::Listening, Some(label));
-            set_status(ui, label, ArrowTone::Listening, None);
+            set_status(ui, label, tone, None);
         }
         "capture_finished" => {
             cancel_talk(ui);
@@ -1554,7 +1556,7 @@ fn voice_update(ui: &mut Ui, event: Value) {
         }
         "wake_detected" if ui.voice_test == VoiceTest::Wake => finish_talk(ui),
         "wake_accepted" if ui.voice_test == VoiceTest::Wake => {
-            complete_request(ui, "Hey JARVIS detected");
+            complete_request(ui, "Argus wake word detected");
             start_voice(ui, VoiceTest::HandsFree, false);
         }
         "listen_idle" => {
