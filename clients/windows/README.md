@@ -49,8 +49,8 @@ $env:CARGO_TARGET_DIR = "C:\ft"
 `freefall-app` is the same client with a window, like the macOS app's
 menu-bar popover:
 
-- **Icon in the notification area.** Click it to show or hide the window;
-  right-click for Quit. Closing the window only hides it.
+- **Icon in the notification area.** The app starts in the tray. Click the icon
+  to open Settings, or right-click for Quit. Closing Settings leaves the app in the tray.
 - **Ask field and history.** Type a request and press Enter; replies,
   results and errors are listed below it. Stop ends the task.
 - **Mode.** Background (the default), Dry-run and Guide; Drive appears only
@@ -61,8 +61,8 @@ menu-bar popover:
   Esc twice or a takeover while it waits turns a Now into a no.
 - **Companion.** A dot and the command's text show where each pointer
   command acts, before it runs; hidden when the task ends.
-- **Push to talk.** Tap Ctrl+Space (Ctrl+Shift+Space when another program
-  has Ctrl+Space) to start. Pause to end the utterance, tap again to submit,
+- **Push to talk.** Tap Ctrl+Shift+Space (Ctrl+Space if another app registered
+  the preferred shortcut) to start. Pause to end the utterance, tap again to submit,
   or hold the shortcut and release it. The desktop transcribes it on the computer.
 - **Model and key.** The model (`vendor:model`, `fake:demo` by default) is
   saved in `%APPDATA%\Freefall\app.txt`; the key goes to Windows Credential

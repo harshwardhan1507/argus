@@ -6,6 +6,8 @@
 //! client without UI, Esc twice stops everything.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -195,6 +197,7 @@ pub struct Client<T: Transport> {
     /// Results not sent yet.
     finished: Vec<CommandResult>,
     stopped: bool,
+    cancel: Option<Arc<AtomicBool>>,
     /// The OS user-input monitor (low-level hooks on Windows), polled between
     /// brain messages and before every command, so takeover and Esc twice
     /// fire while a batch runs.
@@ -240,6 +243,7 @@ impl<T: Transport> Client<T> {
             wake: None,
             finished: Vec::new(),
             stopped: false,
+            cancel: None,
             monitor: None,
             asker: None,
             observer: None,
@@ -261,6 +265,29 @@ impl<T: Transport> Client<T> {
 
     pub fn stopped(&self) -> bool {
         self.stopped
+    }
+
+    /// Install the current request's local Stop signal, including on reused sessions.
+    pub fn set_cancel_flag(&mut self, cancel: Arc<AtomicBool>) {
+        self.b.input.set_cancel_flag(cancel.clone());
+        self.cancel = Some(cancel);
+    }
+
+    fn cancel_requested(&self) -> bool {
+        self.cancel.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+
+    fn stop_if_cancelled(&mut self) -> bool {
+        if !self.cancel_requested() {
+            return false;
+        }
+        if !self.stopped {
+            self.stopped = true;
+            self.queue.clear();
+            self.wake = None;
+            self.release_input();
+        }
+        true
     }
 
     fn send(&mut self, kind: &str, data: &impl Serialize) -> Result<(), String> {
@@ -362,13 +389,16 @@ impl<T: Transport> Client<T> {
     }
 
     pub fn send_text_at(&mut self, text: &str, pointer: Option<[f64; 2]>) -> Result<(), String> {
+        if self.stop_if_cancelled() {
+            return Err("Request cancelled".into());
+        }
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text, "pointer": pointer }))
     }
 
     /// Capture and send one frame if the scope allows it, then the target's
     /// element table (Private mode). Returns whether a frame was sent.
     pub fn capture_once(&mut self) -> Result<bool, String> {
-        if self.stopped || self.guard.tripped().is_some() {
+        if self.stop_if_cancelled() || self.stopped || self.guard.tripped().is_some() {
             return Ok(false);
         }
         // Live layout first (#748): bounds, windows and input must agree
@@ -393,6 +423,9 @@ impl<T: Transport> Client<T> {
         // was posted before this instant and none during the grab.
         let captured = self.now();
         let frame = self.b.capture.grab(display, &plan)?;
+        if self.stop_if_cancelled() {
+            return Ok(false);
+        }
         if !self.guard.allow(frame.owner, self.b.probe.as_ref()) {
             self.log
                 .push(format!("capture stopped: {}", self.guard.tripped().unwrap_or("guard")));
@@ -474,9 +507,16 @@ impl<T: Transport> Client<T> {
     /// Receive and handle at most one message, and carry on after a `wait`
     /// that is over. Returns early when a `wait` ends before `timeout`.
     pub fn pump(&mut self, timeout: Duration) -> Result<Option<BrainEvent>, String> {
+        if self.stop_if_cancelled() {
+            return Ok(None);
+        }
         let left = |t: Instant| t.saturating_duration_since(Instant::now());
         let timeout = self.wake.map_or(timeout, |t| timeout.min(left(t)));
-        let text = match self.t.recv(timeout)? {
+        let incoming = self.t.recv(timeout);
+        if self.stop_if_cancelled() {
+            return Ok(None);
+        }
+        let text = match incoming? {
             // Only when nothing has arrived: a stop already sent comes first.
             None => return self.run_queue().map(|_| None),
             Some(Incoming::Binary(_)) => return Ok(None), // agent voice: not in this skeleton
@@ -519,6 +559,9 @@ impl<T: Transport> Client<T> {
                 // Esc twice or a takeover while the person was deciding: no.
                 if approved && (self.poll_user()? != Decision::Ignore || self.stopped) {
                     approved = false;
+                }
+                if self.stop_if_cancelled() {
+                    return Ok(());
                 }
                 // The summary is the line asked about: a typed value prints as its length.
                 self.log
@@ -587,6 +630,9 @@ impl<T: Transport> Client<T> {
             self.finished.push(result);
             self.queue.pop_front();
         }
+        if self.stop_if_cancelled() {
+            return Ok(());
+        }
         self.send_results()
     }
 
@@ -639,7 +685,7 @@ impl<T: Transport> Client<T> {
     }
 
     fn run(&mut self, c: &WireCommand) -> Result<Value, String> {
-        if self.stopped {
+        if self.stopped || self.cancel_requested() {
             return Err("bad_command: stopped by the user".into());
         }
         let line = lines::parse(&c.line).map_err(|e| format!("bad_command: {e}"))?;
@@ -728,6 +774,9 @@ impl<T: Transport> Client<T> {
         events: &[plan::PlannedEvent],
         target: Option<TargetBinding>,
     ) -> Result<&'static str, String> {
+        if self.cancel_requested() {
+            return Err("Request cancelled".into());
+        }
         self.b.input.post(events, self.cfg.mode, target).inspect_err(|e| {
             // Part of the events may have gone out: let go of anything
             // the agent still holds before reporting the failure.
@@ -838,6 +887,9 @@ impl<T: Transport> Client<T> {
     /// Feed everything the user did since the last poll to the session.
     /// Returns the strongest decision (KillAll over Interrupt over Ignore).
     pub fn poll_user(&mut self) -> Result<Decision, String> {
+        if self.stop_if_cancelled() {
+            return Ok(Decision::KillAll);
+        }
         let events = match self.monitor.as_mut() {
             Some(m) => m(),
             None => return Ok(Decision::Ignore),
@@ -947,6 +999,9 @@ impl<T: Transport> Client<T> {
         // Focus moves to this element (or stays where it was if acting fails).
         self.clicked = None;
         let secure = current.role == privacy::SECURE_ROLE;
+        if self.cancel_requested() {
+            return Err("Request cancelled".into());
+        }
         if secure && let AxAction::Insert(text) = &action {
             // Never typed into without the user's yes on this line. With it:
             // AX focus, then the keys (a password field's value is never read
@@ -1038,6 +1093,38 @@ impl<T: Transport> Drop for Client<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_stop_clears_a_waiting_batch_and_releases_held_input() {
+        let (transport, mut brain) = crate::transport::mem_pair();
+        let (backends, handles) = crate::fakes::backends(None);
+        let mut cfg = ClientConfig::new("test");
+        cfg.mode = Mode::Drive;
+        let mut client = Client::new(cfg, transport, backends);
+        handles
+            .held
+            .borrow_mut()
+            .apply(&plan::PlannedEvent::KeyDown { key: "a".into() });
+        let cancel = Arc::new(AtomicBool::new(false));
+        client.set_cancel_flag(cancel.clone());
+        client.queue = serde_json::from_value(json!([
+            {"cmd_id": "wait", "line": "wait 2000"},
+            {"cmd_id": "press", "line": "press b"}
+        ]))
+        .unwrap();
+        client.run_queue().unwrap();
+        assert_eq!(client.queue.len(), 2);
+        assert!(client.wake.is_some());
+
+        cancel.store(true, Ordering::Release);
+        client.pump(Duration::ZERO).unwrap();
+        assert!(client.stopped());
+        assert!(client.queue.is_empty());
+        assert!(client.wake.is_none());
+        assert!(handles.held.borrow().is_empty());
+        assert_eq!(&*handles.released.borrow(), &[vec!["a".to_string()]]);
+        assert!(brain.recv(Duration::ZERO).unwrap().is_none());
+    }
 
     #[test]
     fn a_refusal_hint_needs_one_unambiguous_input_family() {

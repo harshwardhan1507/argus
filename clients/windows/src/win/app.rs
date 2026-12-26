@@ -733,6 +733,7 @@ fn worker(rx: Receiver<ToWorker>, ui: impl Fn(ToUi) + Clone + 'static, mut setti
                         _ => connect(&settings, &mut brain, target.as_ref(), id, &cancel)?,
                     };
                     bound = binding;
+                    c.set_cancel_flag(cancel.clone());
                     if cancel.load(Ordering::Acquire) {
                         return Ok(None);
                     }
@@ -2977,9 +2978,7 @@ fn run_inner() -> Result<(), String> {
     unsafe { SetLayeredWindowAttributes(ink, KEY, 0, LWA_COLORKEY) }.map_err(|e| e.to_string())?;
 
     let talk_keys = unsafe {
-        if RegisterHotKey(Some(main), HOTKEY_TALK, MOD_CONTROL | MOD_NOREPEAT, VK_SPACE.0 as u32).is_ok() {
-            "Ctrl+Space"
-        } else if RegisterHotKey(
+        if RegisterHotKey(
             Some(main),
             HOTKEY_TALK,
             MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT,
@@ -2988,8 +2987,10 @@ fn run_inner() -> Result<(), String> {
         .is_ok()
         {
             "Ctrl+Shift+Space"
-        } else {
+        } else if RegisterHotKey(Some(main), HOTKEY_TALK, MOD_CONTROL | MOD_NOREPEAT, VK_SPACE.0 as u32).is_ok() {
             "Ctrl+Space"
+        } else {
+            "Hotkey unavailable"
         }
     };
 
@@ -3039,7 +3040,7 @@ fn run_inner() -> Result<(), String> {
     let warm_tts = settings.speak && settings.tts_engine != "windows";
     std::thread::spawn(move || super::speaker::run(voice_rx, warm_tts));
     let worker_thread = std::thread::spawn(move || worker(worker_rx, post, worker_settings));
-    // Warm up the Python brain immediately so the first Ctrl+Space is instant.
+    // Warm up the brain off the UI thread while the tray and hotkey become ready.
     let _ = to_worker.send(ToWorker::Warmup);
 
     UI.with(|u| {
@@ -3056,7 +3057,7 @@ fn run_inner() -> Result<(), String> {
             actions: action_rx,
             fast_rx,
             fast_tx,
-            server: server.clone(),
+            server,
             settings,
             talk_keys: talk_keys.to_string(),
             talking: None,
@@ -3111,13 +3112,6 @@ fn run_inner() -> Result<(), String> {
         nid.szTip[..n].copy_from_slice(&tip[..n]);
         let _ = Shell_NotifyIconW(NIM_ADD, &nid);
     }
-
-    // Open the sleek Raycast-inspired Settings window immediately on launch,
-    // AND flash the floating Arrow HUD briefly so you see it's live!
-    settings_ui::open_window(&server.url);
-    with_ui(|ui| {
-        show_arrow(ui, Some(3000));
-    });
 
     unsafe {
         let mut msg = MSG::default();
