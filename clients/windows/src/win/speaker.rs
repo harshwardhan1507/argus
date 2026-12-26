@@ -220,7 +220,7 @@ fn play(segments: mpsc::Receiver<AudioSegment>, request: &PlaybackRequest<'_>, s
             if rate != *stream_rate {
                 return Err("Speech sample rate changed during playback".into());
             }
-            let gain = f32::from(request.settings.tts_volume) / 100.0;
+            let gain = (f32::from(request.settings.tts_volume) / 100.0) * 1.85;
             let mut written = 0;
             let mut last_write = Instant::now();
             while written < samples.len() && !request.cancelled() {
@@ -258,6 +258,10 @@ fn play(segments: mpsc::Receiver<AudioSegment>, request: &PlaybackRequest<'_>, s
                 return Err("Speaker did not finish playing buffered audio".into());
             }
             std::thread::sleep(Duration::from_millis(5));
+        }
+        // Let the audio hardware drain the final syllable before stopping the stream.
+        if !request.cancelled() {
+            std::thread::sleep(Duration::from_millis(120));
         }
     }
     drop(stream);
@@ -302,6 +306,96 @@ fn segments(text: &str) -> impl Iterator<Item = &str> {
     })
 }
 
+fn number_to_words(n: u64) -> String {
+    const ONES: [&str; 20] = [
+        "zero",
+        "one",
+        "two",
+        "three",
+        "four",
+        "five",
+        "six",
+        "seven",
+        "eight",
+        "nine",
+        "ten",
+        "eleven",
+        "twelve",
+        "thirteen",
+        "fourteen",
+        "fifteen",
+        "sixteen",
+        "seventeen",
+        "eighteen",
+        "nineteen",
+    ];
+    const TENS: [&str; 10] = [
+        "", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety",
+    ];
+    match n {
+        0..=19 => ONES[n as usize].to_string(),
+        20..=99 => {
+            let t = TENS[(n / 10) as usize];
+            let r = n % 10;
+            if r == 0 {
+                t.to_string()
+            } else {
+                format!("{t} {}", ONES[r as usize])
+            }
+        }
+        100..=999 => {
+            let h = ONES[(n / 100) as usize];
+            let r = n % 100;
+            if r == 0 {
+                format!("{h} hundred")
+            } else {
+                format!("{h} hundred {}", number_to_words(r))
+            }
+        }
+        1000..=9999 => {
+            let th = ONES[(n / 1000) as usize];
+            let r = n % 1000;
+            if r == 0 {
+                format!("{th} thousand")
+            } else {
+                format!("{th} thousand {}", number_to_words(r))
+            }
+        }
+        _ => n.to_string(),
+    }
+}
+
+/// Kokoro's `lexicon-gb-en.txt` stores English words ("four", "sixty"), not bare digits
+/// ("4", "64"), so spell out standalone integers before synthesis.
+fn spell_numbers_for_tts(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch.is_ascii_digit() {
+            let mut digits = String::new();
+            digits.push(ch);
+            while let Some(&next) = chars.peek() {
+                if next.is_ascii_digit() {
+                    digits.push(next);
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            if let Ok(n) = digits.parse::<u64>()
+                && n <= 9999
+            {
+                out.push_str(&number_to_words(n));
+            } else {
+                out.push_str(&digits);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 fn kokoro(model: &sherpa::Synthesizer, request: &Speech, start: Instant) -> Result<(), String> {
     let sid = if request.settings.tts_voice == "bm_lewis" {
         27
@@ -309,6 +403,7 @@ fn kokoro(model: &sherpa::Synthesizer, request: &Speech, start: Instant) -> Resu
         26
     };
     let speed = f32::from(request.settings.tts_speed) / 100.0;
+    let spoken_text = spell_numbers_for_tts(&request.text);
     std::thread::scope(|scope| {
         let (tx, rx) = mpsc::sync_channel(1);
         let playback_request = PlaybackRequest {
@@ -321,7 +416,7 @@ fn kokoro(model: &sherpa::Synthesizer, request: &Speech, start: Instant) -> Resu
         };
         let playback = scope.spawn(move || play(rx, &playback_request, start));
         let synthesis = (|| {
-            for sentence in segments(&request.text).take(64) {
+            for sentence in segments(&spoken_text).take(64) {
                 if request.cancel.load(Ordering::Acquire) {
                     break;
                 }

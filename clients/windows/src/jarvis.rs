@@ -96,6 +96,7 @@ pub fn calculate(input: &str) -> Option<String> {
         .replace(" plus ", "+")
         .replace(" minus ", "-")
         .replace(" times ", "*")
+        .replace(" x ", "*")
         .replace(" multiplied by ", "*")
         .replace(" divided by ", "/")
         .replace('×', "*")

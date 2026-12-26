@@ -273,7 +273,7 @@ impl Synthesizer {
         let mut config: SherpaOnnxGenerationConfig = unsafe { std::mem::zeroed() };
         config.sid = sid;
         config.speed = speed;
-        config.silence_scale = 0.2;
+        config.silence_scale = 0.35;
         unsafe {
             let audio = (self.api.generate)(self.model.as_ptr(), text.as_ptr(), &config, None, ptr::null_mut());
             let Some(audio) = audio.as_ref() else {
