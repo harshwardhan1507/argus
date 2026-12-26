@@ -74,25 +74,48 @@ pub(crate) fn remote_with_images<'a>(text: &str, primary: &'a str, fast: &'a str
 /// answered directly over text-only HTTPS in ~0.4–1.0s with zero screenshot
 /// upload tokens and zero screen-screening 503s.
 pub(crate) fn is_text_only_qa(text: &str) -> bool {
-    let t = text.trim().to_ascii_lowercase();
+    let mut t = text.trim().to_ascii_lowercase();
+    loop {
+        let stripped = [
+            "hey argus,",
+            "hey argus",
+            "argus,",
+            "argus",
+            "please",
+            "can you",
+            "could you",
+            "would you",
+            "just",
+        ]
+        .iter()
+        .find(|p| t.starts_with(*p) && t[p.len()..].starts_with([' ', ',', '.']))
+        .copied();
+        let Some(p) = stripped else { break };
+        t = t[p.len()..].trim_start_matches([' ', ',', '.']).to_string();
+    }
+    let t = t.trim_end_matches(['.', '!', '?']).trim();
     if t.is_empty() || t.len() > 200 || t.contains(['\n', '\r', ';']) {
         return false;
     }
     let starts_qa = [
-        "what ", "what's ", "whats ", "who ", "who's ", "when ", "where ", "why ", "how ", "explain ", "define ",
-        "tell me ",
+        "what ", "what's ", "whats ", "who ", "who's ", "when ", "where ", "why ", "how ", "which ", "explain ",
+        "define ", "tell me ", "give me ",
     ]
     .iter()
     .any(|p| t.starts_with(p));
     if !starts_qa {
         return false;
     }
+    let words: Vec<&str> = t
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
     let screen_words = [
-        "screen", "window", "this ", "that ", "here", "click", "open", "close", "type", "write", "button", "tab",
-        "page", "app", "file", "folder", "read ", "look at", "see ", "showing", "cursor", "scroll", "select",
-        "notepad", "chrome", "edge",
+        "screen", "window", "this", "that", "here", "click", "open", "close", "type", "write", "button", "tab", "page",
+        "app", "file", "folder", "read", "look", "see", "showing", "cursor", "scroll", "select", "notepad", "chrome",
+        "edge",
     ];
-    !screen_words.iter().any(|w| t.contains(w))
+    !words.iter().any(|w| screen_words.contains(w))
 }
 
 #[cfg(test)]
@@ -102,8 +125,10 @@ mod tests {
     #[test]
     fn text_only_qa_skips_screen_questions_and_desktop_commands() {
         assert!(is_text_only_qa("What is the capital of Japan?"));
+        assert!(is_text_only_qa("Hey Argus, what is the capital of India?"));
         assert!(is_text_only_qa("who invented Python"));
         assert!(is_text_only_qa("Explain quantum computing simply"));
+        assert!(is_text_only_qa("What happens when an apple falls?"));
         assert!(!is_text_only_qa("What is on my screen?"));
         assert!(!is_text_only_qa("Click this button"));
         assert!(!is_text_only_qa("Open Notepad"));

@@ -2579,9 +2579,14 @@ async def main():
 
 asyncio.run(main())
 "#;
-            let output = std::process::Command::new(&py)
-                .args(["-I", "-B", "-c", script, &model, &fallback_env, &text])
-                .output();
+            let mut cmd = std::process::Command::new(&py);
+            cmd.args(["-I", "-B", "-c", script, &model, &fallback_env, &text]);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+            }
+            let output = cmd.output();
             if cancel.load(Ordering::Acquire) {
                 return;
             }
